@@ -1,6 +1,7 @@
 # Runtime data and generated exports
 data/*.db
 data/*.db-*
+data/backups/
 app/*.db
 exports/*
 
@@ -22,3 +23,12 @@ dist/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Dependencies and local environment secrets
+node_modules/
+.env
+.env.*
+
+# Runtime database files
+microfinance.db
+microfinance.db-*

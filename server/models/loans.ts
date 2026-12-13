@@ -321,6 +321,7 @@ export function getLoan(loanId: number) {
   if (!l) return undefined;
   const c = store.clients.find((x) => x.id === l.client_id);
   const appFee = store.fees.find((f) => f.loan_id === l.id && f.fee_type === 'Application');
+  const staffNames = getLoanStaffNames(l);
   return {
     ...l,
     first_name: c?.first_name || '',
@@ -329,6 +330,23 @@ export function getLoan(loanId: number) {
     location: c?.location || '',
     phone: c?.phone || '',
     application_fee: appFee?.amount || 0,
+    ...staffNames,
+  };
+}
+
+function getLoanStaffNames(loan: Loan) {
+  const userName = (userId: number | null) => {
+    if (userId === null) return '';
+    const user = store.users.find((u) => u.id === userId);
+    return user?.username || '';
+  };
+  const latestDisbursement = store.disbursements
+    .filter((item) => item.loan_id === loan.id)
+    .sort((a, b) => b.id - a.id)[0];
+  return {
+    entered_by_name: userName(loan.created_by),
+    approved_by_name: userName(loan.approved_by),
+    disbursed_by_name: userName(latestDisbursement?.disbursed_by ?? null),
   };
 }
 
@@ -382,6 +400,7 @@ export function listLoans(opts?: { status?: string; approval_status?: string; on
         phone: c?.phone || '',
         outstanding_balance: bal.total,
         application_fee: appFee?.amount || 0,
+        ...getLoanStaffNames(l),
       };
     });
 }
@@ -432,6 +451,20 @@ export function generateAmortisationSchedule(loanId: number) {
 
   if (sched.length > 0) {
     loan.maturity_date = sched[sched.length - 1].due_date;
+  }
+}
+
+function regenerateSchedulePreservingPenalties(loanId: number) {
+  const previousPenalties = new Map(
+    store.repayment_schedule
+      .filter((row) => row.loan_id === loanId && row.penalty_charged > 0)
+      .map((row) => [row.installment_no, row.penalty_charged])
+  );
+  generateAmortisationSchedule(loanId);
+  for (const row of store.repayment_schedule) {
+    if (row.loan_id !== loanId) continue;
+    row.penalty_charged = previousPenalties.get(row.installment_no) || 0;
+    row.status = row.due_date < todayIso() ? 'Overdue' : 'Pending';
   }
 }
 
@@ -803,12 +836,16 @@ export function allocatePayment(
   return allocateStandard(loanId, amount);
 }
 
-export function recomputeLoanRepayments(loanId: number, userId: number | null = null) {
+export function recomputeLoanRepayments(
+  loanId: number,
+  userId: number | null = null,
+  scheduleAlreadyRebuilt = false
+) {
   const loan = store.loans.find((l) => l.id === loanId);
   if (!loan) return;
 
   if (loan.interest_method === 'interest_only_balloon') {
-    generateAmortisationSchedule(loanId);
+    if (!scheduleAlreadyRebuilt) regenerateSchedulePreservingPenalties(loanId);
   } else {
     const today = todayIso();
     for (const rs of store.repayment_schedule) {
@@ -856,6 +893,16 @@ export function rebuildScheduleAndReapplyRepayments(
   const hadPrincipalOrDateChange =
     (newData.principal !== undefined && roundCents(newData.principal) !== loan.principal) ||
     (newData.disbursement_date !== undefined && newData.disbursement_date !== loan.disbursement_date);
+  const scheduleInputsSupplied =
+    newData.principal !== undefined ||
+    newData.interest_rate !== undefined ||
+    newData.interest_method !== undefined ||
+    newData.rate_period !== undefined ||
+    newData.term_months !== undefined ||
+    newData.repayment_frequency !== undefined ||
+    newData.disbursement_date !== undefined ||
+    newData.phase2_term_months !== undefined ||
+    newData.phase2_frequency !== undefined;
 
   if (newData.principal !== undefined) loan.principal = roundCents(newData.principal);
   if (newData.interest_rate !== undefined) loan.interest_rate = Number(newData.interest_rate);
@@ -869,6 +916,9 @@ export function rebuildScheduleAndReapplyRepayments(
   if (newData.phase2_frequency !== undefined) loan.phase2_frequency = newData.phase2_frequency;
   if (newData.purpose !== undefined) loan.purpose = newData.purpose;
   if (newData.collateral !== undefined) loan.collateral = newData.collateral;
+
+  const scheduleRebuilt = scheduleInputsSupplied && loan.status !== 'RolledOver';
+  if (scheduleRebuilt) regenerateSchedulePreservingPenalties(loanId);
 
   if (hadPrincipalOrDateChange) {
     const disb = store.disbursements.find((d) => d.loan_id === loanId);
@@ -896,7 +946,7 @@ export function rebuildScheduleAndReapplyRepayments(
     }
   }
 
-  recomputeLoanRepayments(loanId, userId);
+  recomputeLoanRepayments(loanId, userId, scheduleRebuilt);
   const fresh = getAmortisationSchedule(loanId);
   loan.capitalized_interest = roundCents(fresh.reduce((s, r) => s + r.interest_due, 0));
 }

@@ -4,6 +4,7 @@ import {
   hashSecret,
   nowIso,
   nextId,
+  nextGLCode,
 } from './store.js';
 import { toCents, roundCents } from './money.js';
 import {
@@ -40,6 +41,7 @@ import * as rollovers from './models/rollovers.js';
 import * as badDebts from './models/badDebts.js';
 import * as accounting from './models/accounting.js';
 import * as financials from './models/financials.js';
+import * as ecl from './models/ecl.js';
 import * as budgets from './models/budgets.js';
 import * as payroll from './models/payroll.js';
 import * as reports from './models/reports.js';
@@ -300,7 +302,7 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
     const bs = financials.balanceSheet(asOf);
     const inc = financials.incomeStatement(undefined, asOf);
     const totalAssets = bs.total_assets || 0;
-    const totalEquity = bs.equity?.total || 0;
+    const totalEquity = bs.total_equity || 0;
     const totalIncome = inc.total_income || 0;
     const totalExpenses = inc.total_expenses || 0;
 
@@ -348,16 +350,25 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
 // ---------------------------------------------------------------------
 
 apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
-  const q = String(req.query.q || '').trim().toLowerCase();
+  const q = String(req.query.q || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
   if (!q) return res.json({ items: [] });
+  const terms = q.split(/\s+/).filter(Boolean);
+  const matches = (value: string) => {
+    const hay = value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    return terms.every((term) => hay.includes(term));
+  };
 
   const items: Array<{ type: string; id: number; title: string; subtitle: string; nav: string }> = [];
   const clientMap = new Map(store.clients.map((c) => [c.id, c]));
 
   if (hasPermission(req.user, 'Clients', 'view')) {
     for (const c of store.clients) {
-      const hay = `${c.client_no} ${c.first_name} ${c.last_name} ${c.national_id || ''} ${c.phone || ''}`.toLowerCase();
-      if (hay.includes(q)) {
+      const hay = `${c.client_no} ${c.first_name} ${c.last_name} ${c.national_id || ''} ${c.phone || ''} ${c.location || ''} ${c.status}`;
+      if (matches(hay)) {
         items.push({
           type: 'Client',
           id: c.id,
@@ -372,8 +383,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   if (hasPermission(req.user, 'Loans', 'view')) {
     for (const l of store.loans) {
       const c = clientMap.get(l.client_id);
-      const hay = `${l.loan_no} ${c ? `${c.first_name} ${c.last_name}` : ''} ${l.purpose || ''}`.toLowerCase();
-      if (hay.includes(q)) {
+      const hay = `${l.loan_no} ${c ? `${c.first_name} ${c.last_name} ${c.location || ''}` : ''} ${l.purpose || ''} ${l.status} ${l.interest_method}`;
+      if (matches(hay)) {
         items.push({
           type: 'Loan',
           id: l.id,
@@ -388,8 +399,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   if (hasPermission(req.user, 'Savings', 'view')) {
     for (const s of store.savings_accounts) {
       const c = clientMap.get(s.client_id);
-      const hay = `${s.account_no} ${c ? `${c.first_name} ${c.last_name}` : ''}`.toLowerCase();
-      if (hay.includes(q)) {
+      const hay = `${s.account_no} ${c ? `${c.first_name} ${c.last_name} ${c.location || ''}` : ''} ${s.status}`;
+      if (matches(hay)) {
         items.push({
           type: 'Savings',
           id: s.id,
@@ -403,8 +414,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
 
   if (hasPermission(req.user, 'Fixed Assets', 'view')) {
     for (const a of store.fixed_assets) {
-      const hay = `${a.asset_no} ${a.name} ${a.category} ${a.serial_no || ''}`.toLowerCase();
-      if (hay.includes(q)) {
+      const hay = `${a.asset_no} ${a.name} ${a.category} ${a.serial_no || ''} ${a.location || ''} ${a.status}`;
+      if (matches(hay)) {
         items.push({
           type: 'Asset',
           id: a.id,
@@ -418,8 +429,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
 
   if (hasPermission(req.user, 'Payroll', 'view')) {
     for (const e of store.employees) {
-      const hay = `${e.employee_no} ${e.first_name} ${e.last_name} ${e.job_title || ''} ${e.department || ''}`.toLowerCase();
-      if (hay.includes(q)) {
+      const hay = `${e.employee_no} ${e.first_name} ${e.last_name} ${e.job_title || ''} ${e.department || ''} ${e.employment_type} ${e.active ? 'Active' : 'Inactive'}`;
+      if (matches(hay)) {
         items.push({
           type: 'Employee',
           id: e.id,
@@ -499,6 +510,7 @@ apiRouter.post('/clients/bulk', requireAuth, requirePermission('Clients', 'edit'
             national_id: r.national_id || null,
             gender: r.gender || null,
             location: r.location || null,
+            status: ['Active', 'Inactive', 'Blacklisted'].includes(r.status) ? r.status : 'Active',
             phone: r.phone || null,
             address: r.address || null,
             occupation: r.occupation || null,
@@ -546,6 +558,14 @@ apiRouter.delete('/clients/:id', requireAuth, requirePermission('Clients', 'dele
 
 apiRouter.get('/clients/:id/history', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
   res.json(clients.clientLoanHistory(Number(req.params.id)));
+});
+
+apiRouter.get('/clients/:id/statement', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
+  try {
+    res.json(clients.clientLoanStatement(Number(req.params.id), String(req.query.status || 'all')));
+  } catch (err) {
+    handleError(res, err);
+  }
 });
 
 apiRouter.get('/clients/:id/behavior', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
@@ -1171,7 +1191,14 @@ apiRouter.get('/accounting/accounts/:code/ledger', requireAuth, requirePermissio
 apiRouter.post('/accounting/accounts', requireAuth, requireAdmin, (req, res) => {
   try {
     const b = req.body || {};
-    const id = accounting.createAccount(b.code, b.name, b.type, Boolean(b.is_control));
+    const id = accounting.createAccount(
+      nextGLCode(b.type),
+      b.name,
+      b.type,
+      Boolean(b.is_control),
+      null,
+      b.balance_sheet_classification
+    );
     res.json(accounting.getAccount(id));
   } catch (err) {
     handleError(res, err);
@@ -1220,6 +1247,31 @@ apiRouter.post('/accounting/quick-posting', requireAuth, requirePermission('Acco
 apiRouter.post('/accounting/journal-entry', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
   try {
     const b = req.body || {};
+    if (Array.isArray(b.entries)) {
+      const entries = b.entries.map((entry: any) => ({
+        entry_date: String(entry.entry_date || ''),
+        description: String(entry.description || ''),
+        reference: entry.reference ? String(entry.reference) : null,
+        location: entry.location ? String(entry.location) : null,
+        lines: (Array.isArray(entry.lines) ? entry.lines : []).map((line: any) => ({
+          account: line.account,
+          debit: b._in_cents ? roundCents(line.debit || 0) : toCents(line.debit || 0),
+          credit: b._in_cents ? roundCents(line.credit || 0) : toCents(line.credit || 0),
+          memo: line.memo || null,
+        })),
+      }));
+      const batchName = String(b.batch_name || '').trim();
+      const ids = accounting.postManualJournalBatch({ entries, batch_name: batchName, user_id: req.user!.id });
+      ids.forEach((id: number, index: number) => audit.logAudit({
+        user_id: req.user!.id,
+        module: 'Accounting',
+        action: 'MANUAL_JOURNAL',
+        entity_ref: `JE-${id}`,
+        summary: `Posted manual journal entry in batch "${batchName}": ${entries[index].description}`,
+      }));
+      res.json({ journal_ids: ids, count: ids.length });
+      return;
+    }
     const lines = (Array.isArray(b.lines) ? b.lines : []).map((l: any) => ({
       account: l.account,
       debit: b._in_cents ? roundCents(l.debit || 0) : toCents(l.debit || 0),
@@ -1229,6 +1281,7 @@ apiRouter.post('/accounting/journal-entry', requireAuth, requirePermission('Acco
     const id = accounting.postManualJournal({
       entry_date: b.entry_date,
       description: b.description,
+      batch_name: b.batch_name ? String(b.batch_name) : null,
       lines,
       reference: b.reference || null,
       user_id: req.user!.id,
@@ -1323,11 +1376,38 @@ apiRouter.get('/financials/cash-flow', requireAuth, requirePermission('Accountin
   );
 });
 
-apiRouter.post('/financials/close-period', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
+apiRouter.get('/financials/ifrs9-ecl', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  res.json(ecl.ifrs9ECL(req.query.as_of ? String(req.query.as_of) : undefined));
+});
+
+apiRouter.put('/financials/ifrs9-ecl/policy', requireAuth, requireAdmin, (req, res) => {
   try {
-    const { date_from, date_to } = req.body || {};
-    if (!date_from || !date_to) throw new Error('date_from and date_to are required.');
-    res.json(financials.closePeriodToProfitAndLoss(date_from, date_to, req.user!.id));
+    const policy = ecl.saveECLPolicy(req.body || {});
+    audit.logAudit({
+      user_id: (req as AuthedRequest).user!.id,
+      module: 'Accounting',
+      action: 'UPDATE_IFRS9_ECL_POLICY',
+      entity_ref: 'IFRS9-ECL',
+      summary: `Updated ECL stage thresholds, PD/LGD assumptions, and ${policy.scenarios.length} forecast scenario(s).`,
+    });
+    res.json(policy);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/financials/year-end-close', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
+  try {
+    const year = Number(req.body?.year);
+    const result = financials.closeYearToRetainedEarnings(year, req.user!.id);
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'YEAR_END_CLOSE',
+      entity_ref: `YEAR-${year}`,
+      summary: `Closed financial year ${year} to Retained Earnings (net income ${result.net_income}).`,
+    });
+    res.json(result);
   } catch (err) {
     handleError(res, err);
   }
@@ -1436,7 +1516,7 @@ apiRouter.put('/payroll/employees/:id', requireAuth, requirePermission('Payroll'
       user_id: req.user!.id,
       module: 'Payroll',
       action: 'UPDATE_EMPLOYEE',
-      entity_ref: emp?.employee_no || req.params.id,
+      entity_ref: emp?.employee_no || String(req.params.id),
       summary: `Updated employee record ${emp?.first_name} ${emp?.last_name}`,
     });
     res.json(emp);
@@ -1453,7 +1533,7 @@ apiRouter.post('/payroll/employees/:id/terminate', requireAuth, requirePermissio
       user_id: req.user!.id,
       module: 'Payroll',
       action: 'TERMINATE_EMPLOYEE',
-      entity_ref: emp?.employee_no || req.params.id,
+      entity_ref: emp?.employee_no || String(req.params.id),
       summary: `Terminated employee ${emp?.first_name} ${emp?.last_name}`,
     });
     res.json(emp);
@@ -1559,7 +1639,7 @@ apiRouter.post('/payroll/periods/:id/generate', requireAuth, requirePermission('
       user_id: req.user!.id,
       module: 'Payroll',
       action: 'GENERATE_PAYSLIPS',
-      entity_ref: req.params.id,
+      entity_ref: String(req.params.id),
       summary: `Generated payslips for payroll period #${req.params.id}`,
     });
     res.json({ summary, payslips: payroll.listPayslips(Number(req.params.id)) });

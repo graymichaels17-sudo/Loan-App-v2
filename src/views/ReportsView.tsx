@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Printer, RefreshCw } from 'lucide-react';
+import { RefreshCw, BarChart3 } from 'lucide-react';
 import { apiFetch, fmtMoney, todayStr } from '../lib/api';
 import { ColumnDef, DataTable, inputCls, labelCls, StatusBadge } from '../components/ui/Common';
 
@@ -30,6 +30,17 @@ const REPORTS: ReportDef[] = [
   { id: 'rollover_fee', title: '16. Rollover Fee Report', filter: 'date_range' },
   { id: 'location_summary', title: '17. Location Activity Summary', filter: 'location_summary' },
 ];
+
+const REPORT_GROUPS = [
+  { label: 'Portfolio Position', ids: ['fund_position'] },
+  { label: 'Collections & Arrears', ids: ['arrears', 'past_maturity', 'clients_due_per_day', 'expected_collections'] },
+  { label: 'Interest & Fees', ids: ['interest_received', 'interest_due', 'admin_fees', 'application_fees', 'rollover_fee'] },
+  { label: 'Loan Activity', ids: ['disbursement', 'repayment', 'loan_statements', 'rollover'] },
+  { label: 'Risk & Recovery', ids: ['bad_debts', 'bad_debts_recovery'] },
+  { label: 'Location Analysis', ids: ['location_summary'] },
+];
+
+const reportLabel = (title: string) => title.replace(/^\d+\.\s*/, '');
 
 export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => void }) {
   const today = todayStr();
@@ -69,6 +80,7 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
 
   useEffect(() => {
     setStatusFilter('');
+    setData(null);
     load(selectedId);
   }, [selectedId]);
 
@@ -358,8 +370,12 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
     return (
       <div className="space-y-3">
         {summaryLine && (
-          <div className="px-4 py-2.5 rounded-lg bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] text-sm font-semibold text-blue-600 dark:text-[#60A5FA]">
-            {summaryLine}
+          <div className="flex items-start gap-3 px-4 py-3 rounded-xl bg-blue-50/70 dark:bg-blue-500/10 border border-blue-100 dark:border-blue-400/20">
+            <div className="mt-0.5 rounded-lg bg-white dark:bg-[#14263D] p-2 text-blue-600 dark:text-[#60A5FA]"><BarChart3 className="w-4 h-4" /></div>
+            <div className="min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">Report Summary</div>
+              <div className="mt-0.5 text-sm font-semibold text-slate-800 dark:text-slate-100">{summaryLine}</div>
+            </div>
           </div>
         )}
         <DataTable<any>
@@ -374,37 +390,46 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
     );
   };
 
+  const activeGroup = REPORT_GROUPS.find((group) => group.ids.includes(selectedId))?.label || 'Portfolio Reports';
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
-      <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-3 space-y-1 h-fit no-print">
-        <div className="text-xs font-bold text-slate-500 dark:text-[#8DA6C4] uppercase tracking-wider px-2 py-1.5">
-          Portfolio Reports (17)
-        </div>
-        {REPORTS.map((r) => (
-          <button
-            key={r.id}
-            onClick={() => setSelectedId(r.id)}
-            className={`w-full text-left px-3 py-2 text-xs font-medium rounded-lg transition-colors ${
-              r.id === selectedId
-                ? 'bg-blue-600 text-white font-semibold'
-                : 'text-slate-700 dark:text-[#CBD5E1] hover:bg-slate-100 dark:hover:bg-[#14263D]'
-            }`}
-          >
-            {r.title}
-          </button>
-        ))}
-      </div>
-
-      <div className="lg:col-span-3 space-y-4">
-        <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h1 className="text-lg font-bold text-slate-900 dark:text-white">{activeDef.title}</h1>
-            <p className="text-xs text-slate-500 dark:text-[#8DA6C4]">Dynamic portfolio analytics &amp; CSV/print export</p>
+    <div className="min-w-0 space-y-4">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-[#1E3552] dark:bg-[#0E1C2E] sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="rounded-xl bg-blue-50 p-2.5 text-blue-600 dark:bg-blue-500/10 dark:text-[#60A5FA]"><BarChart3 className="h-5 w-5" /></div>
+            <div>
+              <h1 className="text-lg font-bold text-slate-900 dark:text-white">Portfolio Reports</h1>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8DA6C4]">Choose a report to review portfolio performance and activity.</p>
+            </div>
           </div>
+          <div className="w-full sm:w-[min(100%,420px)] no-print">
+            <label className={labelCls}>Select report · {REPORTS.length} available</label>
+            <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)} className={inputCls} aria-label="Select portfolio report">
+              {REPORT_GROUPS.map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.ids.map((id) => {
+                    const report = REPORTS.find((r) => r.id === id)!;
+                    return <option key={report.id} value={report.id}>{reportLabel(report.title)}</option>;
+                  })}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+        </div>
+      </section>
 
-          <div className="flex flex-wrap items-end gap-2 no-print">
+      <div className="min-w-0 space-y-4">
+        <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-3 sm:p-4">
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-blue-600 dark:text-[#60A5FA]">{activeGroup}</div>
+              <h2 className="mt-0.5 text-base font-bold text-slate-900 dark:text-white">{reportLabel(activeDef.title)}</h2>
+            </div>
+
+          <div className="flex flex-wrap items-end gap-2.5 no-print">
             {(activeDef.filter === 'as_of' || activeDef.filter === 'due_date') && (
-              <div>
+              <div className="min-w-[145px]">
                 <label className={labelCls}>
                   {activeDef.filter === 'due_date' ? 'Due Date' : 'As Of Date'}
                 </label>
@@ -419,7 +444,7 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
 
             {(activeDef.filter === 'date_range' || activeDef.filter === 'location_summary') && (
               <>
-                <div>
+                <div className="min-w-[145px]">
                   <label className={labelCls}>From</label>
                   <input
                     type="date"
@@ -428,7 +453,7 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
                     className={inputCls}
                   />
                 </div>
-                <div>
+                <div className="min-w-[145px]">
                   <label className={labelCls}>To</label>
                   <input
                     type="date"
@@ -441,7 +466,7 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
             )}
 
             {activeDef.filter === 'location_summary' && (
-              <div>
+              <div className="min-w-[145px]">
                 <label className={labelCls}>Grouping</label>
                 <select
                   value={period}
@@ -456,7 +481,7 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
             )}
 
             {activeDef.filter === 'status' && (
-              <div>
+              <div className="min-w-[145px]">
                 <label className={labelCls}>Status</label>
                 <select
                   value={statusFilter}
@@ -484,21 +509,18 @@ export function ReportsView({ onToast }: { onToast: (t: 'error', m: string) => v
             )}
 
             <button
-              onClick={() => load(selectedId)}
-              className="flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+              onClick={() => load(selectedId)} disabled={loading}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
             >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Run Report
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> {loading ? 'Running…' : 'Run Report'}
             </button>
-            <button
-              onClick={() => window.print()}
-              className="flex items-center gap-1.5 px-3 py-2 text-sm font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1] hover:bg-slate-200 dark:hover:bg-[#1E3A5F]"
-            >
-              <Printer className="w-4 h-4" /> Print
-            </button>
+          </div>
           </div>
         </div>
 
-        {renderBody()}
+        {loading && !data ? (
+          <div className="rounded-xl border border-slate-200 dark:border-[#1E3552] bg-white dark:bg-[#0E1C2E] px-5 py-12 text-center text-sm text-slate-500 dark:text-[#8DA6C4]">Preparing report…</div>
+        ) : renderBody()}
       </div>
     </div>
   );

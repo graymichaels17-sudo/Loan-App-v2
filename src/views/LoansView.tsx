@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   Check,
   X,
-  Upload,
   Download,
   Edit2,
   Trash2,
@@ -21,12 +20,14 @@ import {
   NavIntent,
   parseCsvText,
   PermissionMatrix,
+  printPdfReport,
   todayStr,
   User,
 } from '../lib/api';
 import {
   ConfirmModal,
   DataTable,
+  CsvImportMenu,
   inputCls,
   labelCls,
   Modal,
@@ -625,26 +626,14 @@ export function LoansView({
               <option value="WrittenOff">WrittenOff</option>
               <option value="Rejected">Rejected</option>
             </select>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                onClick={() =>
-                  downloadCsv(
-                    'loans_template.csv',
-                    ['client_no', 'principal', 'interest_rate', 'interest_method', 'rate_period', 'term_months', 'repayment_frequency', 'admin_fee', 'application_fee', 'purpose', 'collateral'],
-                    [['CLI-000001', '1000', '10', 'flat', 'month', '3', 'monthly', '20', '10', 'Working capital', 'Motorbike']]
-                  )
-                }
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
-              >
-                <Download className="w-3.5 h-3.5" /> Loan CSV Template
-              </button>
-              {canEdit && (
-                <label className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1] cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" /> Bulk Loans CSV
-                  <input type="file" accept=".csv" onChange={handleBulkLoansCsv} className="hidden" />
-                </label>
-              )}
-            </div>
+            {canEdit && (
+              <CsvImportMenu
+                label="Bulk Loans CSV"
+                templateName="loans_template.csv"
+                templateHeaders={['client_no', 'principal', 'interest_rate', 'interest_method', 'rate_period', 'term_months', 'repayment_frequency', 'admin_fee', 'application_fee', 'purpose', 'collateral']}
+                onImport={handleBulkLoansCsv}
+              />
+            )}
           </div>
 
           <DataTable<any>
@@ -680,6 +669,9 @@ export function LoansView({
               },
               { key: 'status', label: 'Status', render: (r) => <StatusBadge status={r.status} /> },
               { key: 'approval_status', label: 'Approval', render: (r) => <StatusBadge status={r.approval_status} /> },
+              { key: 'entered_by_name', label: 'Entered By', render: (r) => r.entered_by_name || '—' },
+              { key: 'approved_by_name', label: 'Approved By', render: (r) => r.approved_by_name || '—' },
+              { key: 'disbursed_by_name', label: 'Disbursed By', render: (r) => r.disbursed_by_name || '—' },
             ]}
             renderActions={(l) => (
               <div className="inline-flex items-center gap-1">
@@ -769,6 +761,7 @@ export function LoansView({
             columns={[
               { key: 'loan_no', label: 'Loan #' },
               { key: 'application_date', label: 'Applied' },
+              { key: 'entered_by_name', label: 'Entered By', render: (r) => r.entered_by_name || '—' },
               { key: 'client', label: 'Client', render: (r) => `${r.first_name} ${r.last_name}` },
               { key: 'location', label: 'Location' },
               { key: 'principal', label: 'Principal', align: 'right', render: (r) => fmtMoney(r.principal) },
@@ -1169,25 +1162,12 @@ export function LoansView({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-bold text-blue-600 dark:text-[#60A5FA]">Record Loan Repayment</h3>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadCsv(
-                        'repayments_template.csv',
-                        ['loan_no', 'amount', 'payment_date', 'method', 'reference', 'notes'],
-                        [['LN-00001', '250.00', todayStr(), 'Cash', 'RCPT-001', 'Installment']]
-                      )
-                    }
-                    className="flex items-center gap-1 px-2.5 py-1 text-xs rounded bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
-                  >
-                    <Download className="w-3.5 h-3.5" /> CSV Template
-                  </button>
-                  <label className="flex items-center gap-1 px-2.5 py-1 text-xs rounded bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1] cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" /> Bulk CSV
-                    <input type="file" accept=".csv" onChange={handleBulkRepaymentsCsv} className="hidden" />
-                  </label>
-                </div>
+                <CsvImportMenu
+                  label="Bulk Repayments CSV"
+                  templateName="repayments_template.csv"
+                  templateHeaders={['loan_no', 'amount', 'payment_date', 'method', 'reference', 'notes']}
+                  onImport={handleBulkRepaymentsCsv}
+                />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
@@ -1369,10 +1349,62 @@ export function LoansView({
                   </button>
                 )}
                 <button
-                  onClick={() => window.print()}
+                  onClick={() => {
+                    const headers = ['Date', 'Description', 'Principal', 'Interest', 'Fees / Penalties', 'Payment', 'Running Balance'];
+                    const rows = stmtData.rows.map((r: any) => [
+                      r.date,
+                      r.description,
+                      r.principal_charge !== null ? fmtMoney(r.principal_charge) : '',
+                      r.interest_charge !== null ? fmtMoney(r.interest_charge) : '',
+                      r.fee_charge !== null ? fmtMoney(r.fee_charge) : '',
+                      r.payment !== null ? fmtMoney(r.payment) : '',
+                      r.balance !== null ? fmtMoney(r.balance) : '',
+                    ]);
+                    void downloadCsv(`loan_statement_${stmtData.loan.loan_no}.csv`, headers, rows, {
+                      details: [
+                        ['Loan / chain', `${stmtData.loan.loan_no}${stmtData.chain_length > 1 ? ` (${stmtData.chain_length} loans)` : ''}`],
+                        ['Client', `${stmtData.loan.first_name} ${stmtData.loan.last_name} (${stmtData.loan.client_no})`],
+                        ['Current total owed', fmtMoney(stmtData.balance.total)],
+                        ['Principal outstanding', fmtMoney(stmtData.balance.principal)],
+                        ['Interest outstanding', fmtMoney(stmtData.balance.interest)],
+                        ['Arrears', fmtMoney(stmtData.arrears_amount)],
+                        ['Overdue installments', String(stmtData.overdue_installments.length)],
+                        ['Next installment due', stmtData.next_installment ? `${stmtData.next_installment.due_date} (${fmtMoney(stmtData.next_installment.amount_due)})` : 'Settled'],
+                      ],
+                    });
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
+                >
+                  <Download className="w-3.5 h-3.5" /> CSV
+                </button>
+                <button
+                  onClick={() => {
+                    const headers = ['Date', 'Description', 'Principal', 'Interest', 'Fees / Penalties', 'Payment', 'Running Balance'];
+                    const rows = stmtData.rows.map((r: any) => [
+                      r.date,
+                      r.description,
+                      r.principal_charge !== null ? fmtMoney(r.principal_charge) : '',
+                      r.interest_charge !== null ? fmtMoney(r.interest_charge) : '',
+                      r.fee_charge !== null ? fmtMoney(r.fee_charge) : '',
+                      r.payment !== null ? fmtMoney(r.payment) : '',
+                      r.balance !== null ? fmtMoney(r.balance) : '',
+                    ]);
+                    void printPdfReport(`Loan Statement — ${stmtData.loan.loan_no}`, headers, rows, {
+                      details: [
+                        ['Loan / chain', `${stmtData.loan.loan_no}${stmtData.chain_length > 1 ? ` (${stmtData.chain_length} loans)` : ''}`],
+                        ['Client', `${stmtData.loan.first_name} ${stmtData.loan.last_name} (${stmtData.loan.client_no})`],
+                        ['Current total owed', fmtMoney(stmtData.balance.total)],
+                        ['Principal outstanding', fmtMoney(stmtData.balance.principal)],
+                        ['Interest outstanding', fmtMoney(stmtData.balance.interest)],
+                        ['Arrears', fmtMoney(stmtData.arrears_amount)],
+                        ['Overdue installments', String(stmtData.overdue_installments.length)],
+                        ['Next installment due', stmtData.next_installment ? `${stmtData.next_installment.due_date} (${fmtMoney(stmtData.next_installment.amount_due)})` : 'Settled'],
+                      ],
+                    });
+                  }}
                   className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white"
                 >
-                  <Printer className="w-3.5 h-3.5" /> Print Official Statement
+                  <Printer className="w-3.5 h-3.5" /> PDF
                 </button>
               </div>
             )}
@@ -1517,15 +1549,17 @@ export function LoansView({
                     <AlertCircle className="w-3.5 h-3.5" /> Charge Manual Penalty
                   </button>
                 )}
-                <button
-                  onClick={() => window.print()}
-                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white"
-                >
-                  <Printer className="w-3.5 h-3.5" /> Print Schedule
-                </button>
               </div>
             )}
           </div>
+
+          {schedData && (
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-[#1E3552] dark:bg-[#0E1C2E] sm:grid-cols-3">
+              <div><div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#8DA6C4]">Entered By</div><div className="mt-0.5 text-sm font-medium text-slate-900 dark:text-white">{schedData.loan.entered_by_name || '—'}</div></div>
+              <div><div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#8DA6C4]">Approved By</div><div className="mt-0.5 text-sm font-medium text-slate-900 dark:text-white">{schedData.loan.approved_by_name || '—'}</div></div>
+              <div><div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#8DA6C4]">Disbursed By</div><div className="mt-0.5 text-sm font-medium text-slate-900 dark:text-white">{schedData.loan.disbursed_by_name || '—'}</div></div>
+            </div>
+          )}
 
           {schedData && (
             <DataTable<any>

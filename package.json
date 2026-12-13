@@ -7,7 +7,9 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/core.test.ts tests/store.persistence.test.ts tests/financials.close.test.ts tests/financials.ecl.test.ts",
+    "test:backup": "python -m unittest discover -s tests -p test_backup_database.py"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",

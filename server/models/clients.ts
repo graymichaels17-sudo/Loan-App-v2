@@ -1,5 +1,6 @@
 import { store, Client, nextId, nextSequenceNumber, nowIso, todayIso } from '../store.js';
 import { roundCents, round2 } from '../money.js';
+import * as loanModel from './loans.js';
 
 export function createClient(data: Partial<Client>, userId: number | null = null): number {
   const first = (data.first_name || '').trim();
@@ -102,6 +103,135 @@ export function deleteClient(clientId: number) {
 
 export function clientLoanHistory(clientId: number) {
   return store.loans.filter((l) => l.client_id === clientId).sort((a, b) => b.id - a.id);
+}
+
+export function clientLoanStatement(clientId: number, statusFilter = 'all') {
+  const client = store.clients.find((row) => row.id === clientId);
+  if (!client) throw new Error('Client not found.');
+  const normalizedStatus = statusFilter.trim().toLowerCase();
+  const allowedStatuses = ['all', 'active', 'closed', 'rolledover'];
+  if (!allowedStatuses.includes(normalizedStatus)) {
+    throw new Error('Status must be All, Active, Closed, or RolledOver.');
+  }
+
+  const selectedLoans = clientLoanHistory(clientId)
+    .filter((loan) => normalizedStatus === 'all' || loan.status.toLowerCase() === normalizedStatus)
+    .sort((a, b) => (a.disbursement_date || a.application_date).localeCompare(b.disbursement_date || b.application_date) || a.id - b.id);
+
+  const statementRows: Array<{
+    sequence: number;
+    loan_id: number;
+    loan_no: string;
+    loan_status: string;
+    date: string;
+    description: string;
+    charge: number;
+    payment: number;
+    balance: number;
+  }> = [];
+  const loanSummaries = selectedLoans.map((loan) => {
+    const ledger = loanModel.loanStatementLedger(loan.id);
+    const receivedRollover = store.rollovers.find(
+      (row) => row.new_loan_id === loan.id && row.status === 'Completed'
+    );
+    const parentLoan = receivedRollover
+      ? store.loans.find((row) => row.id === receivedRollover.original_loan_id)
+      : undefined;
+    const transferredOut = store.rollovers.find(
+      (row) => row.original_loan_id === loan.id && row.status === 'Completed'
+    );
+    const nextLoan = transferredOut
+      ? store.loans.find((row) => row.id === transferredOut.new_loan_id)
+      : undefined;
+
+    const events = ledger.rows.map((row, index) => {
+      let order = 3;
+      if (row.description.includes('Opening Balance')) order = 0;
+      else if (row.description.includes('Interest Due')) order = 1;
+      else if (row.description.includes('Penalty Charged')) order = 2;
+      return {
+        date: row.date,
+        description:
+          row.description.includes('Opening Balance') && parentLoan
+            ? `Rollover received from ${parentLoan.loan_no}`
+            : row.description,
+        charge: row.charge,
+        payment: row.payment,
+        order,
+        sequence: index,
+      };
+    });
+
+    if (transferredOut) {
+      events.push({
+        date: transferredOut.rollover_date,
+        description: `Balance transferred to ${nextLoan?.loan_no || 'new loan'}`,
+        charge: 0,
+        payment: transferredOut.outstanding_balance,
+        order: 4,
+        sequence: events.length,
+      });
+    }
+
+    events.sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.sequence - b.sequence);
+    let runningBalance = 0;
+    for (const event of events) {
+      if (
+        transferredOut &&
+        event.date > transferredOut.rollover_date &&
+        (event.description.includes('Interest Due') || event.description.includes('Penalty Charged'))
+      ) continue;
+      runningBalance = roundCents(runningBalance + event.charge - event.payment);
+      statementRows.push({
+        sequence: statementRows.length,
+        loan_id: loan.id,
+        loan_no: loan.loan_no,
+        loan_status: loan.status,
+        date: event.date,
+        description: event.description,
+        charge: event.charge,
+        payment: event.payment,
+        balance: runningBalance,
+      });
+    }
+
+    const payments = store.repayments.filter((row) => row.loan_id === loan.id);
+    const outstanding = loanModel.outstandingBalance(loan.id);
+    return {
+      loan_id: loan.id,
+      loan_no: loan.loan_no,
+      status: loan.status,
+      application_date: loan.application_date,
+      disbursement_date: loan.disbursement_date,
+      principal: loan.principal,
+      amount_paid: roundCents(payments.reduce((total, row) => total + row.amount, 0)),
+      outstanding_balance: outstanding.total,
+    };
+  });
+
+  statementRows.sort((a, b) => a.date.localeCompare(b.date) || a.loan_no.localeCompare(b.loan_no) || a.sequence - b.sequence);
+  statementRows.forEach((row, index) => { row.sequence = index; });
+
+  return {
+    client: {
+      id: client.id,
+      client_no: client.client_no,
+      first_name: client.first_name,
+      last_name: client.last_name,
+      national_id: client.national_id,
+      phone: client.phone,
+      location: client.location,
+      address: client.address,
+    },
+    status: normalizedStatus,
+    loans: loanSummaries,
+    rows: statementRows,
+    summary: {
+      loan_count: loanSummaries.length,
+      amount_paid: roundCents(loanSummaries.reduce((total, loan) => total + loan.amount_paid, 0)),
+      outstanding_balance: roundCents(loanSummaries.reduce((total, loan) => total + loan.outstanding_balance, 0)),
+    },
+  };
 }
 
 function diffDays(dateA: string, dateB: string): number {

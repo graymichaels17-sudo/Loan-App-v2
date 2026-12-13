@@ -88,7 +88,7 @@ export function LoginView({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4 relative">
+    <div className="min-h-screen min-h-[100dvh] bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4 relative">
       {onToggleTheme && (
         <button
           type="button"

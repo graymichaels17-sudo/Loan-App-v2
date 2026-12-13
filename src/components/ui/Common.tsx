@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
-import { Download, Printer, Search, X, ChevronUp, ChevronDown, Check } from 'lucide-react';
-import { downloadCsv, evalMathInput } from '../../lib/api';
+import React, { useMemo, useRef, useState } from 'react';
+import { Download, Printer, Search, X, ChevronUp, ChevronDown, Check, Upload } from 'lucide-react';
+import { downloadCsv, evalMathInput, printPdfReport } from '../../lib/api';
 
 export function ToastBanner({
   toast,
@@ -46,7 +46,7 @@ export function Modal({
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 backdrop-blur-[1px] p-4">
       <div
-        className={`w-full ${widthClass} bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col max-h-[90vh]`}
+        className={`modal-max-height w-full min-w-0 ${widthClass} bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col min-h-0 max-h-[90vh]`}
       >
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 no-print">
           <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">{title}</h3>
@@ -239,10 +239,14 @@ export function SearchableSelect({
 
   const selected = options.find((o) => String(o.value) === String(value));
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = normalizeSearchText(query);
     if (!q) return options.slice(0, 60);
+    const terms = q.split(/\s+/).filter(Boolean);
     return options
-      .filter((o) => `${o.label} ${o.sub || ''}`.toLowerCase().includes(q))
+      .filter((o) => {
+        const hay = normalizeSearchText(`${o.label} ${o.sub || ''}`);
+        return terms.every((term) => hay.includes(term));
+      })
       .slice(0, 60);
   }, [options, query]);
 
@@ -252,12 +256,9 @@ export function SearchableSelect({
         <Search className="w-3.5 h-3.5 text-slate-400 ml-2.5 shrink-0" />
         <input
           type="text"
-          value={open ? query : selected ? selected.label : ''}
+          value={open ? query : selected ? selected.label : query}
           placeholder={selected ? selected.label : placeholder}
-          onFocus={() => {
-            setQuery('');
-            setOpen(true);
-          }}
+          onFocus={() => setOpen(true)}
           onBlur={() => setTimeout(() => setOpen(false), 160)}
           onChange={(e) => {
             setQuery(e.target.value);
@@ -287,6 +288,7 @@ export function SearchableSelect({
                 onMouseDown={(e) => {
                   e.preventDefault();
                   onChange(String(opt.value));
+                    setQuery('');
                   setOpen(false);
                 }}
                 className={`w-full text-left px-3 py-2 text-sm flex items-center justify-between hover:bg-blue-50 dark:hover:bg-slate-800 ${
@@ -321,6 +323,64 @@ export interface ColumnDef<T> {
   className?: string;
 }
 
+function exportTitle(name?: string): string {
+  return (name || 'Data Export')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+export function CsvImportMenu({
+  templateName,
+  templateHeaders,
+  onImport,
+  label = 'Bulk CSV',
+}: {
+  templateName: string;
+  templateHeaders: string[];
+  onImport: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  label?: string;
+}) {
+  const closeMenu = (element: HTMLElement) => element.closest('details')?.removeAttribute('open');
+  return (
+    <details className="relative">
+      <summary className="flex list-none cursor-pointer items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:bg-[#14263D] dark:text-[#CBD5E1] dark:hover:bg-[#1E3A5F]">
+        <Upload className="h-3.5 w-3.5" /> {label} <ChevronDown className="h-3.5 w-3.5" />
+      </summary>
+      <div className="absolute right-0 z-30 mt-1 min-w-48 overflow-hidden rounded-lg border border-slate-200 bg-white p-1 shadow-lg dark:border-[#1E3552] dark:bg-[#0E1C2E]">
+        <button type="button" onClick={(event) => {
+          void downloadCsv(templateName, templateHeaders, [], { template: true });
+          closeMenu(event.currentTarget);
+        }} className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-[#CBD5E1] dark:hover:bg-[#14263D]">
+          <Download className="h-3.5 w-3.5" /> Download template
+        </button>
+        <label className="flex cursor-pointer items-center gap-2 rounded-md px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-[#CBD5E1] dark:hover:bg-[#14263D]">
+          <Upload className="h-3.5 w-3.5" /> Choose CSV file
+          <input type="file" accept=".csv" onChange={(event) => {
+            onImport(event);
+            closeMenu(event.currentTarget);
+          }} className="hidden" />
+        </label>
+      </div>
+    </details>
+  );
+}
+
+function exportNodeText(value: React.ReactNode): string {
+  if (value === null || value === undefined || typeof value === 'boolean') return '';
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (Array.isArray(value)) return value.map(exportNodeText).join('');
+  if (React.isValidElement(value)) return exportNodeText((value.props as { children?: React.ReactNode }).children);
+  return '';
+}
+
+function normalizeSearchText(value: unknown): string {
+  return String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 export function DataTable<T>({
   columns,
   rows,
@@ -328,6 +388,7 @@ export function DataTable<T>({
   searchPlaceholder,
   searchFilter,
   exportName,
+  exportDetails,
   enablePrint = false,
   totalsRow,
   selectable = false,
@@ -345,6 +406,7 @@ export function DataTable<T>({
   searchPlaceholder?: string;
   searchFilter?: (row: T, query: string) => boolean;
   exportName?: string;
+  exportDetails?: Array<[string, unknown]>;
   enablePrint?: boolean;
   totalsRow?: Record<string, React.ReactNode>;
   selectable?: boolean;
@@ -359,17 +421,26 @@ export function DataTable<T>({
   const [search, setSearch] = useState('');
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
+  const tableRef = useRef<HTMLDivElement>(null);
 
   const filtered = useMemo(() => {
-    if (!search.trim()) return rows;
-    const q = search.trim().toLowerCase();
+    const q = normalizeSearchText(search).trim();
+    if (!q) return rows;
     if (searchFilter) return rows.filter((r) => searchFilter(r, q));
-    return rows.filter((r) =>
-      columns.some((c) => {
-        const val = c.csvValue ? c.csvValue(r) : (r as any)[c.key];
-        return String(val ?? '').toLowerCase().includes(q);
-      })
-    );
+    const terms = q.split(/\s+/).filter(Boolean);
+    return rows.filter((row) => {
+      const recordValues = Object.values(row as Record<string, unknown>).filter(
+        (value) => value === null || ['string', 'number', 'boolean'].includes(typeof value)
+      );
+      const columnValues = columns.flatMap((column) => {
+        const rawValue = (row as any)[column.key];
+        const csvValue = column.csvValue?.(row);
+        const renderedValue = column.render ? exportNodeText(column.render(row)) : '';
+        return [rawValue, csvValue, renderedValue];
+      });
+      const hay = normalizeSearchText([...recordValues, ...columnValues].join(' '));
+      return terms.every((term) => hay.includes(term));
+    });
   }, [rows, search, searchFilter, columns]);
 
   const sorted = useMemo(() => {
@@ -393,18 +464,38 @@ export function DataTable<T>({
     selectable && allKeys.length > 0 && allKeys.every((k) => selectedKeys?.has(k));
 
   const handleExport = () => {
-    if (!exportName) return;
     const headers = columns.map((c) => c.label);
-    const data = sorted.map((r) =>
-      columns.map((c) => (c.csvValue ? c.csvValue(r) : (r as any)[c.key]))
+    const renderedRows = Array.from(tableRef.current?.querySelectorAll('tbody tr') || [])
+      .filter((row) => !row.querySelector('td[colspan]'));
+    const data = sorted.map((r, rowIndex) => {
+      const visibleCells = Array.from(renderedRows[rowIndex]?.querySelectorAll('td:not(.no-print)') || []);
+      return columns.map((c, colIndex) => c.csvValue
+        ? c.csvValue(r)
+        : visibleCells[colIndex]?.textContent?.trim() ?? (r as any)[c.key]);
+    });
+    if (totalsRow) data.push(columns.map((c) => exportNodeText(totalsRow[c.key])));
+    const filename = (exportName || 'data_export').replace(/[^a-z0-9._-]+/gi, '_');
+    void downloadCsv(`${filename}.csv`, headers, data, { details: exportDetails });
+  };
+
+  const handlePdfExport = async () => {
+    const table = tableRef.current?.querySelector('table');
+    const headers = Array.from(table?.querySelectorAll('thead th:not(.no-print)') || [])
+      .map((cell) => cell.textContent?.trim() || '')
+      .filter(Boolean);
+    const bodyRows = Array.from(table?.querySelectorAll('tbody tr') || []).map((row) =>
+      Array.from(row.querySelectorAll('td:not(.no-print)')).map((cell) => cell.textContent?.trim() || '')
     );
-    downloadCsv(`${exportName}.csv`, headers, data);
+    const footerRows = Array.from(table?.querySelectorAll('tfoot tr') || []).map((row) =>
+      Array.from(row.querySelectorAll('td:not(.no-print)')).map((cell) => cell.textContent?.trim() || '')
+    );
+    const title = exportTitle(exportName);
+    await printPdfReport(title, headers, [...bodyRows, ...footerRows], { details: exportDetails });
   };
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-      {(searchPlaceholder || exportName || enablePrint) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 no-print">
+    <div ref={tableRef} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 no-print">
           {searchPlaceholder ? (
             <div className="relative flex-1 min-w-[200px] max-w-sm">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
@@ -423,27 +514,22 @@ export function DataTable<T>({
             {searchPlaceholder && (
               <span className="text-xs text-slate-500 dark:text-slate-400 mr-1 tabular-nums">{sorted.length} rows</span>
             )}
-            {exportName && (
-              <button
-                type="button"
-                onClick={handleExport}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" /> CSV
-              </button>
-            )}
-            {enablePrint && (
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 whitespace-nowrap shrink-0"
-              >
-                <Printer className="w-3.5 h-3.5" /> Print
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleExport}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" /> CSV
+            </button>
+            <button
+              type="button"
+              onClick={handlePdfExport}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 whitespace-nowrap shrink-0"
+            >
+              <Printer className="w-3.5 h-3.5" /> PDF
+            </button>
           </div>
         </div>
-      )}
       <div className="overflow-x-auto">
         <table className="w-full text-sm text-left border-collapse tabular-nums">
           <thead>

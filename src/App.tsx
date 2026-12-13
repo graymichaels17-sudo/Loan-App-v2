@@ -440,10 +440,10 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+    <div className="h-dvh min-h-[100dvh] w-full overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Left Sidebar */}
       <aside
-        className={`hidden md:flex flex-col shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 transition-all duration-200 no-print ${
+        className={`hidden lg:flex flex-col shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 transition-all duration-200 no-print ${
           collapsed ? 'w-[68px]' : 'w-60'
         }`}
       >
@@ -568,7 +568,7 @@ export function App() {
 
       {/* Mobile Drawer */}
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 md:hidden flex">
+        <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
             className="fixed inset-0 bg-slate-950/60"
             onClick={() => setMobileNavOpen(false)}
@@ -627,7 +627,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="md:hidden p-1.5 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="lg:hidden p-1.5 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Menu className="w-4 h-4" />
             </button>
@@ -635,7 +635,7 @@ export function App() {
               type="button"
               onClick={() => setCollapsed((c) => !c)}
               title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="hidden md:inline-flex p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="hidden lg:inline-flex p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
             </button>
@@ -654,7 +654,7 @@ export function App() {
               setSearchCursor(0);
               setSearchOpen(true);
             }}
-            className="flex items-center justify-between gap-3 w-full max-w-xs sm:max-w-sm px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 hover:border-blue-500 transition-colors"
+            className="flex min-w-0 items-center justify-between gap-3 w-full max-w-xs sm:max-w-sm px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 hover:border-blue-500 transition-colors"
           >
             <span className="flex items-center gap-2 truncate">
               <Search className="w-3.5 h-3.5 shrink-0" />
@@ -714,7 +714,7 @@ export function App() {
         </header>
 
         {/* Page Content */}
-        <main className="flex-1 min-w-0 p-4 md:p-6 overflow-y-auto">
+        <main className="flex-1 min-w-0 min-h-0 p-4 md:p-6 overflow-y-auto overflow-x-hidden overscroll-contain">
           {activePage === 'dashboard' && <DashboardView onToast={showToast} onNavigate={navigateTo} />}
           {activePage === 'clients' && (
             <ClientsView user={user} perms={perms} onToast={showToast} navIntent={navIntent} />

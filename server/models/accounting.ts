@@ -9,14 +9,20 @@ import {
   BadDebtRecovery,
   Expense,
   nextId,
+  nextGLCode,
   nowIso,
   todayIso,
 } from '../store.js';
 import { roundCents } from '../money.js';
 
 export class UnbalancedEntryError extends Error {}
+export class DuplicateJournalSourceError extends Error {}
+export class ClosedFinancialYearError extends Error {}
 
 export const ACCOUNT_TYPES: AccountType[] = ['Asset', 'Liability', 'Equity', 'Income', 'Expense'];
+const GL_TYPE_PREFIX: Record<AccountType, string> = {
+  Asset: '1', Liability: '2', Equity: '3', Income: '4', Expense: '5',
+};
 export const PROFIT_AND_LOSS_CODE = '3200';
 export const CASH_AND_BANK_CODES = ['1000', '1010', '1020', '1030'] as const;
 
@@ -57,13 +63,23 @@ export function createAccount(
   name: string,
   type: AccountType,
   isControl = false,
-  parentId: number | null = null
+  parentId: number | null = null,
+  balanceSheetClassification?: 'Current' | 'Non-current'
 ): number {
   const c = (code || '').trim();
   const n = (name || '').trim();
-  if (!c || !n) throw new Error('Code and name are required.');
+  if (!n) throw new Error('Account name is required.');
   if (!ACCOUNT_TYPES.includes(type)) {
     throw new Error(`Type must be one of: ${ACCOUNT_TYPES.join(', ')}.`);
+  }
+  if (!/^\d{4}$/.test(c) || !c.startsWith(GL_TYPE_PREFIX[type])) {
+    throw new Error(`GL codes for ${type} accounts must be four digits and start with ${GL_TYPE_PREFIX[type]}.`);
+  }
+  if (
+    balanceSheetClassification !== undefined &&
+    !['Current', 'Non-current'].includes(balanceSheetClassification)
+  ) {
+    throw new Error('Balance sheet classification must be Current or Non-current.');
   }
   if (store.accounts.some((a) => a.code === c || a.name === n)) {
     throw new Error('An account with that code or name already exists.');
@@ -74,6 +90,8 @@ export function createAccount(
     code: c,
     name: n,
     type,
+    balance_sheet_classification:
+      type === 'Asset' || type === 'Liability' ? balanceSheetClassification || 'Current' : null,
     parent_id: parentId,
     is_control: isControl ? 1 : 0,
   });
@@ -82,36 +100,70 @@ export function createAccount(
 
 export function updateAccount(
   accountId: number,
-  updates: { code?: string; name?: string; type?: AccountType; is_control?: boolean }
+  updates: {
+    code?: string;
+    name?: string;
+    type?: AccountType;
+    is_control?: boolean;
+    balance_sheet_classification?: 'Current' | 'Non-current' | null;
+  }
 ) {
   const row = getAccount(accountId);
   if (!row) throw new Error('Account not found.');
 
+  const targetType = updates.type ?? row.type;
+  if (updates.type !== undefined && !ACCOUNT_TYPES.includes(updates.type)) {
+    throw new Error(`Type must be one of: ${ACCOUNT_TYPES.join(', ')}.`);
+  }
+  if (updates.type !== undefined && updates.type !== row.type) {
+    if (PROTECTED_CODES.has(row.code)) {
+      throw new Error(`'${row.code} - ${row.name}' is a core system account and its category can't be changed.`);
+    }
+    if (accountHasActivity(accountId)) {
+      throw new Error('An account with posted transactions cannot be moved to a different GL category.');
+    }
+  }
+  if (
+    updates.balance_sheet_classification !== undefined &&
+    updates.balance_sheet_classification !== null &&
+    !['Current', 'Non-current'].includes(updates.balance_sheet_classification)
+  ) {
+    throw new Error('Balance sheet classification must be Current or Non-current.');
+  }
+  if (
+    updates.balance_sheet_classification !== undefined &&
+    updates.balance_sheet_classification !== null &&
+    targetType !== 'Asset' &&
+    targetType !== 'Liability'
+  ) {
+    throw new Error('Only asset and liability accounts can be classified as current or non-current.');
+  }
+
   if (updates.code !== undefined) {
     const newCode = updates.code.trim();
-    if (PROTECTED_CODES.has(row.code) && newCode !== row.code) {
-      throw new Error(
-        `'${row.code} - ${row.name}' is a core system account posted to directly by the accounting engine, so its code can't be changed (you can still rename it).`
-      );
+    const codeChangesWithType = updates.type !== undefined && updates.type !== row.type;
+    if (newCode !== row.code && !codeChangesWithType) {
+      throw new Error('GL codes are generated automatically and cannot be edited.');
     }
-    if (newCode !== row.code && store.accounts.some((a) => a.code === newCode && a.id !== accountId)) {
-      throw new Error(`Account code '${newCode}' already exists.`);
-    }
-    row.code = newCode;
   }
   if (updates.name !== undefined) {
     row.name = updates.name.trim();
   }
   if (updates.type !== undefined) {
-    if (!ACCOUNT_TYPES.includes(updates.type)) {
-      throw new Error(`Type must be one of: ${ACCOUNT_TYPES.join(', ')}.`);
-    }
-    if (PROTECTED_CODES.has(row.code) && updates.type !== row.type && accountHasActivity(accountId)) {
-      throw new Error(
-        `'${row.code} - ${row.name}' already has posted transactions; changing its category now would make past statements inconsistent.`
-      );
-    }
+    const typeChanged = updates.type !== row.type;
     row.type = updates.type;
+    if (typeChanged) row.code = nextGLCode(row.type);
+    if (row.type === 'Asset' || row.type === 'Liability') {
+      row.balance_sheet_classification = updates.balance_sheet_classification || row.balance_sheet_classification || 'Current';
+    } else {
+      row.balance_sheet_classification = null;
+    }
+  }
+  if (updates.balance_sheet_classification !== undefined) {
+    row.balance_sheet_classification =
+      row.type === 'Asset' || row.type === 'Liability'
+        ? updates.balance_sheet_classification || 'Current'
+        : null;
   }
   if (updates.is_control !== undefined) {
     row.is_control = updates.is_control ? 1 : 0;
@@ -141,11 +193,11 @@ export function ensureProfitAndLossAccount(): number {
 }
 
 export function getOrCreateExpenseAccount(categoryName: string): number {
-  const code = 'EXP-' + categoryName.trim().toUpperCase().replace(/ /g, '_').slice(0, 20);
-  const existing = store.accounts.find((a) => a.code === code);
+  const name = categoryName.trim();
+  const existing = store.accounts.find((a) => a.type === 'Expense' && a.name === name);
   if (existing) return existing.id;
   const parent = store.accounts.find((a) => a.code === '5900');
-  return createAccount(code, categoryName, 'Expense', false, parent ? parent.id : null);
+  return createAccount(nextGLCode('Expense'), name, 'Expense', false, parent ? parent.id : null);
 }
 
 export interface JournalLineInput {
@@ -158,6 +210,7 @@ export interface JournalLineInput {
 export function postJournal(opts: {
   entry_date: string;
   description: string;
+  batch_name?: string | null;
   lines: JournalLineInput[];
   source_type?: string | null;
   source_id?: number | null;
@@ -165,6 +218,19 @@ export function postJournal(opts: {
   created_by?: number | null;
   location?: string | null;
 }): number {
+  const latestClosedDate = store.journal_entries
+    .filter((entry) => entry.source_type === 'year_end_close')
+    .reduce((latest, entry) => !latest || entry.entry_date > latest ? entry.entry_date : latest, '');
+  if (latestClosedDate && opts.source_type !== 'year_end_close' && opts.entry_date <= latestClosedDate) {
+    throw new ClosedFinancialYearError(`The financial year ending ${latestClosedDate} is closed. Entries must be dated after this date.`);
+  }
+  if (opts.source_type && opts.source_id != null && store.journal_entries.some(
+    (entry) => entry.source_type === opts.source_type && entry.source_id === opts.source_id
+  )) {
+    throw new DuplicateJournalSourceError(
+      `A journal entry already exists for ${opts.source_type} #${opts.source_id}. Review the existing posting before retrying.`
+    );
+  }
   const totalDebit = roundCents(opts.lines.reduce((s, l) => s + roundCents(l.debit ?? 0), 0));
   const totalCredit = roundCents(opts.lines.reduce((s, l) => s + roundCents(l.credit ?? 0), 0));
   if (totalDebit !== totalCredit) {
@@ -183,6 +249,7 @@ export function postJournal(opts: {
   store.journal_entries.push({
     id: journalId,
     entry_date: opts.entry_date,
+    batch_name: opts.batch_name ?? null,
     reference: opts.reference ?? null,
     source_type: opts.source_type ?? null,
     source_id: opts.source_id ?? null,
@@ -364,7 +431,14 @@ export function trialBalance(asOfDate?: string) {
     totals.set(jl.account_id, t);
   }
 
-  const rows: Array<{ code: string; name: string; type: AccountType; debit: number; credit: number }> = [];
+  const rows: Array<{
+    code: string;
+    name: string;
+    type: AccountType;
+    debit: number;
+    credit: number;
+    balance_sheet_classification?: 'Current' | 'Non-current' | null;
+  }> = [];
   for (const acc of listAccounts()) {
     const t = totals.get(acc.id) || { debit: 0, credit: 0 };
     const debitNatural = acc.type === 'Asset' || acc.type === 'Expense';
@@ -376,6 +450,7 @@ export function trialBalance(asOfDate?: string) {
       code: acc.code,
       name: acc.name,
       type: acc.type,
+      balance_sheet_classification: acc.balance_sheet_classification,
       debit: debitCol,
       credit: creditCol,
     });
@@ -428,6 +503,7 @@ export function postManualEntry(opts: {
 export function postManualJournal(opts: {
   entry_date: string;
   description: string;
+  batch_name?: string | null;
   lines: JournalLineInput[];
   reference?: string | null;
   user_id?: number | null;
@@ -436,12 +512,69 @@ export function postManualJournal(opts: {
   return postJournal({
     entry_date: opts.entry_date,
     description: opts.description,
+    batch_name: opts.batch_name ?? null,
     lines: opts.lines,
     source_type: 'manual_journal',
     reference: opts.reference ?? null,
     created_by: opts.user_id ?? null,
     location: opts.location || null,
   });
+}
+
+export type ManualJournalDraft = {
+  entry_date: string;
+  description: string;
+  lines: JournalLineInput[];
+  reference?: string | null;
+  location?: string | null;
+};
+
+export function postManualJournalBatch(opts: { entries: ManualJournalDraft[]; batch_name: string; user_id?: number | null }): number[] {
+  if (!opts.entries.length) throw new Error('Add at least one journal entry before posting.');
+  if (!opts.batch_name.trim()) throw new Error('Enter a name for this journal batch.');
+
+  // Validate the complete batch before changing the ledger, so one invalid entry
+  // cannot leave only part of the batch posted.
+  opts.entries.forEach((entry, index) => {
+    const label = `Entry ${index + 1}`;
+    const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(entry.entry_date)
+      ? new Date(`${entry.entry_date}T00:00:00.000Z`)
+      : null;
+    if (!parsedDate || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== entry.entry_date) {
+      throw new Error(`${label}: enter a valid date.`);
+    }
+    if (!entry.description.trim()) throw new Error(`${label}: enter a description.`);
+    if (entry.lines.length < 2) throw new Error(`${label}: add at least two account lines.`);
+    let debits = 0;
+    let credits = 0;
+    entry.lines.forEach((line, lineIndex) => {
+      const lineLabel = `${label}, line ${lineIndex + 1}`;
+      resolveAccount(line.account);
+      const debit = roundCents(line.debit ?? 0);
+      const credit = roundCents(line.credit ?? 0);
+      if (debit < 0 || credit < 0) throw new Error(`${lineLabel}: amounts cannot be negative.`);
+      if ((debit > 0 && credit > 0) || (debit === 0 && credit === 0)) {
+        throw new Error(`${lineLabel}: enter an amount in either Debit or Credit.`);
+      }
+      debits += debit;
+      credits += credit;
+    });
+    if (roundCents(debits) <= 0 || roundCents(debits) !== roundCents(credits)) {
+      throw new Error(`${label}: debits (${(debits / 100).toFixed(2)}) must equal credits (${(credits / 100).toFixed(2)}).`);
+    }
+  });
+
+  const originalEntryCount = store.journal_entries.length;
+  const originalLineCount = store.journal_lines.length;
+  const originalCounters = { ...store.counters };
+  try {
+    return opts.entries.map((entry) => postManualJournal({ ...entry, batch_name: opts.batch_name.trim(), user_id: opts.user_id }));
+  } catch (error) {
+    store.journal_entries.length = originalEntryCount;
+    store.journal_lines.length = originalLineCount;
+    store.counters = originalCounters;
+    throw error;
+  }
 }
 
 export function listManualEntries(dateFrom?: string, dateTo?: string) {
@@ -458,6 +591,7 @@ export function listManualEntries(dateFrom?: string, dateTo?: string) {
   const result: Array<{
     id: number;
     date: string;
+    batch_name: string;
     description: string;
     account: string;
     dr: number;
@@ -474,6 +608,7 @@ export function listManualEntries(dateFrom?: string, dateTo?: string) {
       result.push({
         id: je.id,
         date: je.entry_date,
+        batch_name: je.batch_name || '',
         description: je.description || '',
         account: a ? `${a.code} - ${a.name}` : String(l.account_id),
         dr: l.debit,
@@ -538,6 +673,7 @@ export function accountLedger(codeOrId: string | number, dateFrom?: string, date
   const rows: Array<{
     journal_id: number;
     entry_date: string;
+    batch_name: string;
     reference: string | null;
     source_type: string | null;
     description: string;
@@ -562,6 +698,7 @@ export function accountLedger(codeOrId: string | number, dateFrom?: string, date
       reference: je.reference,
       source_type: je.source_type,
       description: je.description || '',
+      batch_name: je.batch_name || '',
       memo: jl.memo,
       debit: jl.debit,
       credit: jl.credit,
