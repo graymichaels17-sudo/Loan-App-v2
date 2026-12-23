@@ -32,7 +32,7 @@ import {
   MessageCircle,
   ClipboardList,
 } from 'lucide-react';
-import { apiFetch, canPerm, NavIntent, PermissionMatrix, setAuthToken, setUnauthorizedHandler, User } from './lib/api';
+import { apiFetch, canPerm, NavIntent, PermissionMatrix, setActiveCurrency, setAuthToken, setUnauthorizedHandler, User } from './lib/api';
 import { Modal, ToastBanner } from './components/ui/Common';
 import { AccountSecurityModal, LoginView } from './components/LoginView';
 import { DashboardView } from './views/DashboardView';
@@ -187,12 +187,14 @@ export function App() {
     try {
       const c = await apiFetch<Record<string, string>>('/api/company');
       setCompany(c);
+      setActiveCurrency(c.base_currency_code, c.currency_symbol);
     } catch {
       // ignore
     }
   };
 
   useEffect(() => {
+    loadCompany();
     if (typeof window !== 'undefined' &&
       (window.location.hash.toLowerCase() === '#portal' ||
        window.location.pathname.toLowerCase() === '/portal' ||
@@ -201,7 +203,6 @@ export function App() {
       setBooting(false);
       return;
     }
-    loadCompany();
     apiFetch<{
       user: User;
       permissions: PermissionMatrix;
@@ -782,8 +783,16 @@ export function App() {
             </kbd>
           </button>
 
-          {/* Right: Quick Create + Theme Switch */}
+          {/* Right: Reporting Currency + Notifications + Quick Create + Theme Switch */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigateTo({ page: 'accounting', tab: 'settings' })}
+              title="Reporting currency (configured in Accounting Settings)"
+              className="hidden sm:inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-[11px] font-mono font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span className="text-blue-600 dark:text-blue-400">{(company.base_currency_code || 'USD').toUpperCase()}</span>
+            </button>
             <div className="relative">
               <button
                 type="button"
@@ -888,7 +897,9 @@ export function App() {
 
         {/* Page Content */}
         <main className="flex-1 min-w-0 min-h-0 p-4 md:p-6 overflow-y-auto overflow-x-auto print:block print:h-auto print:p-0 print:overflow-visible">
-          {activePage === 'dashboard' && <DashboardView onToast={showToast} onNavigate={navigateTo} />}
+          {activePage === 'dashboard' && (
+            <DashboardView company={company} onToast={showToast} onNavigate={navigateTo} />
+          )}
           {activePage === 'clients' && (
             <ClientsView user={user} perms={perms} onToast={showToast} navIntent={navIntent} />
           )}
@@ -908,7 +919,13 @@ export function App() {
           {activePage === 'assets' && <FixedAssetsView user={user} perms={perms} onToast={showToast} />}
           {activePage === 'reports' && <ReportsView onToast={showToast} />}
           {activePage === 'accounting' && (
-            <AccountingView user={user} perms={perms} onToast={showToast} navIntent={navIntent} />
+            <AccountingView
+              user={user}
+              perms={perms}
+              onToast={showToast}
+              navIntent={navIntent}
+              onCompanyUpdated={loadCompany}
+            />
           )}
           {activePage === 'payroll' && <PayrollView company={company} onToast={showToast} />}
           {activePage === 'audit' && <AuditView onToast={showToast} />}

@@ -7,10 +7,10 @@ import {
   NavIntent,
   parseCsvText,
   PermissionMatrix,
+  setActiveCurrency,
   todayStr,
   User,
 } from '../lib/api';
-import { SUPPORTED_CURRENCIES } from '../lib/currencies';
 import {
   ConfirmModal,
   DataTable,
@@ -21,47 +21,35 @@ import {
   StatusBadge,
   TabBar,
 } from '../components/ui/Common';
+import { GlPostingWorkbench, StoredExchangeRate } from '../components/GlPostingWorkbench';
+import { AccountingSettingsPanel, AccountingSettingsState } from '../components/AccountingSettingsPanel';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-type JournalLineDraft = {
-  account: string;
-  debit: string;
-  credit: string;
-  memo: string;
-  location: string;
-  cost_center_id: string;
-  tax_code_id: string;
-  dimensions: Record<string, string>;
+const DEFAULT_ACCOUNTING_SETTINGS: AccountingSettingsState = {
+  base_currency_code: 'USD',
+  currency_symbol: '$',
+  fx_rate_display_mode: 'direct',
+  require_treasury_rate: true,
+  journal_count: 0,
+  currency_locked: false,
+  exchange_rate_count: 0,
+  open_period_count: 0,
+  closed_period_count: 0,
 };
-
-type JournalDraft = {
-  entry_date: string;
-  description: string;
-  reference: string;
-  currency_code: string;
-  exchange_rate: number;
-  auto_reverse_date: string | null;
-  lines: JournalLineDraft[];
-  preview?: any;
-};
-
-const emptyJournalLine = (): JournalLineDraft => ({
-  account: '', debit: '', credit: '', memo: '', location: '', cost_center_id: '', tax_code_id: '', dimensions: {},
-});
-
-const createJournalReference = () => `GJ-${Date.now().toString(36).toUpperCase()}`;
 
 export function AccountingView({
   user,
   perms,
   onToast,
   navIntent,
+  onCompanyUpdated,
 }: {
   user: User;
   perms: PermissionMatrix;
   onToast: (t: 'success' | 'error' | 'info', m: string) => void;
   navIntent?: NavIntent | null;
+  onCompanyUpdated?: () => void | Promise<void>;
 }) {
   const canEdit = canPerm(perms, user.role, 'Accounting', 'edit');
   const canDelete = canPerm(perms, user.role, 'Accounting', 'delete');
@@ -79,8 +67,13 @@ export function AccountingView({
   const [expCategories, setExpCategories] = useState<any[]>([]);
   const [dimensions, setDimensions] = useState<Array<{ code: string; name: string; active: number }>>([]);
   const [taxCodes, setTaxCodes] = useState<Array<{ id: number; code: string; name: string; rate_percent: number; direction: 'input' | 'output'; tax_account_code: string; active: number }>>([]);
-  const [exchangeRates, setExchangeRates] = useState<Array<{ id: number; rate_date: string; base_currency: string; transaction_currency: string; rate: number; source: string }>>([]);
-  const [baseCurrency, setBaseCurrency] = useState('USD');
+  const [exchangeRates, setExchangeRates] = useState<StoredExchangeRate[]>([]);
+  const [acctSettings, setAcctSettings] = useState<AccountingSettingsState>(DEFAULT_ACCOUNTING_SETTINGS);
+  const baseCurrency = acctSettings.base_currency_code || 'USD';
+  const currencySymbol = acctSettings.currency_symbol || '$';
+  const fxDisplayMode = acctSettings.fx_rate_display_mode || 'direct';
+  const requireTreasuryRate = acctSettings.require_treasury_rate !== false;
+  const fmtBase = (cents: number | null | undefined) => fmtMoney(cents, currencySymbol);
 
   // Quick posting
   const [qpDate, setQpDate] = useState(today);
@@ -99,28 +92,13 @@ export function AccountingView({
   const [expPaidTo, setExpPaidTo] = useState('');
   const [expDesc, setExpDesc] = useState('');
 
-  // Journal Entry
-  const [jeDate, setJeDate] = useState(today);
-  const [jeDesc, setJeDesc] = useState('');
-  const [jeRef, setJeRef] = useState(createJournalReference);
-  const [jeLines, setJeLines] = useState<JournalLineDraft[]>([emptyJournalLine(), emptyJournalLine()]);
-  const [jeCurrency, setJeCurrency] = useState('USD');
-  const [jeRate, setJeRate] = useState('1');
-  const [jeRateStatus, setJeRateStatus] = useState('');
-  const [jeAutoReverseDate, setJeAutoReverseDate] = useState('');
-  const [importedJournals, setImportedJournals] = useState<JournalDraft[]>([]);
-  const [importBusy, setImportBusy] = useState(false);
+  // FX Revaluation & Cost Centers
   const [fxAsOfDate, setFxAsOfDate] = useState(today);
   const [fxPnlAccount, setFxPnlAccount] = useState('');
   const [fxFctrAccount, setFxFctrAccount] = useState('');
   const [fxPreview, setFxPreview] = useState<any | null>(null);
   const [fxPreviewBusy, setFxPreviewBusy] = useState(false);
   const [costCenters, setCostCenters] = useState<Array<{ id: number; name: string; active: number }>>([]);
-  const [journalPreview, setJournalPreview] = useState<any | null>(null);
-  const [journalPreviewLoading, setJournalPreviewLoading] = useState(false);
-  const [previewModalOpen, setPreviewModalOpen] = useState(false);
-  const [journalEvidence, setJournalEvidence] = useState<Array<{ id: number; filename: string; size_bytes: number }>>([]);
-  const [journalBusy, setJournalBusy] = useState(false);
 
   // Budgets
   const [budgets, setBudgets] = useState<any[]>([]);
@@ -191,7 +169,7 @@ export function AccountingView({
 
   const loadBase = async () => {
     try {
-      const [accRes, locRes, catRes, budRes, centerRes, dimensionRes, company, periodRes, rateRes, taxCodeRows] = await Promise.all([
+      const [accRes, locRes, catRes, budRes, centerRes, dimensionRes, company, periodRes, rateRes, taxCodeRows, settingsRes] = await Promise.all([
         apiFetch<any[]>('/api/accounting/accounts'),
         apiFetch<any[]>('/api/settings/locations?active_only=true'),
         apiFetch<any[]>('/api/accounting/expense-categories'),
@@ -200,8 +178,9 @@ export function AccountingView({
         apiFetch<Array<{ code: string; name: string; active: number }>>('/api/accounting/dimensions?active_only=true'),
         apiFetch<Record<string, string>>('/api/company'),
         apiFetch<any[]>('/api/accounting/periods'),
-        apiFetch<Array<{ id: number; rate_date: string; base_currency: string; transaction_currency: string; rate: number; source: string }>>('/api/accounting/exchange-rates'),
+        apiFetch<StoredExchangeRate[]>('/api/accounting/exchange-rates'),
         apiFetch<Array<{ id: number; code: string; name: string; rate_percent: number; direction: 'input' | 'output'; tax_account_code: string; active: number }>>('/api/accounting/tax-codes'),
+        apiFetch<AccountingSettingsState>('/api/accounting/settings').catch(() => null),
       ]);
       setAccounts(accRes);
       setFxPnlAccount((current) => current || accRes.find((account) => !account.is_control && ['Income', 'Expense'].includes(account.type))?.code || '');
@@ -221,9 +200,20 @@ export function AccountingView({
       setAccountingPeriods(periodRes);
       setExchangeRates(rateRes);
       setTaxCodes(taxCodeRows);
-      const base = (company.base_currency_code || 'USD').toUpperCase();
-      setBaseCurrency(base);
-      setJeCurrency((current) => current === 'USD' && base !== 'USD' ? base : current);
+      if (settingsRes) {
+        setAcctSettings(settingsRes);
+        setActiveCurrency(settingsRes.base_currency_code, settingsRes.currency_symbol);
+      } else {
+        const nextCode = (company.base_currency_code || 'USD').toUpperCase();
+        const nextSymbol = company.currency_symbol || '$';
+        setAcctSettings((prev) => ({
+          ...prev,
+          base_currency_code: nextCode,
+          currency_symbol: nextSymbol,
+        }));
+        setActiveCurrency(nextCode, nextSymbol);
+      }
+      await onCompanyUpdated?.();
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Failed to load accounting data.');
     }
@@ -232,60 +222,6 @@ export function AccountingView({
   useEffect(() => {
     loadBase();
   }, []);
-
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(`mf_gl_journal_draft_${user.id}`);
-      if (!saved) return;
-      const draft = JSON.parse(saved);
-      const validLines = Array.isArray(draft?.lines) && draft.lines.length > 0 && draft.lines.every((line: any) =>
-        line && typeof line === 'object' &&
-        ['account', 'debit', 'credit', 'memo', 'location', 'cost_center_id'].every((key) => typeof line[key] === 'string') &&
-        line.dimensions && typeof line.dimensions === 'object' && !Array.isArray(line.dimensions)
-      );
-      if (draft && validLines) {
-        setJeDate(typeof draft.entry_date === 'string' ? draft.entry_date : today);
-        setJeDesc(typeof draft.description === 'string' ? draft.description : '');
-        setJeRef(typeof draft.reference === 'string' ? draft.reference : '');
-        setJeCurrency(typeof draft.currency_code === 'string' ? draft.currency_code : 'USD');
-        setJeRate(typeof draft.exchange_rate === 'number' || typeof draft.exchange_rate === 'string' ? String(draft.exchange_rate) : '1');
-        setJeAutoReverseDate(typeof draft.auto_reverse_date === 'string' ? draft.auto_reverse_date : '');
-        setJeLines(draft.lines);
-      } else {
-        onToast('error', 'Saved journal draft has an invalid format and was not restored.');
-      }
-    } catch (error) {
-      onToast('error', error instanceof Error ? `Saved journal draft could not be restored: ${error.message}` : 'Saved journal draft could not be restored.');
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!jeDate || !jeCurrency) return;
-    if (jeCurrency === baseCurrency) {
-      setJeRate('1');
-      setJeRateStatus(`Base currency (${baseCurrency}); exchange rate is 1.000000.`);
-      return;
-    }
-    let active = true;
-    setJeRate('');
-    setJeRateStatus('Looking up the RBZ rate for the selected posting date…');
-    apiFetch<any>('/api/accounting/exchange-rates/lookup', {
-      method: 'POST',
-      json: { rate_date: jeDate, transaction_currency: jeCurrency },
-    }).then((rate) => {
-      if (!active) return;
-      setJeRate(String(rate.rate));
-      setJeRateStatus(`${rate.cached ? 'Saved' : 'RBZ'} rate · ${rate.rate} ${baseCurrency} per 1 ${jeCurrency}`);
-      if (rate.id) {
-        setExchangeRates((current) => current.some((item) => item.id === rate.id) ? current : [rate, ...current]);
-      }
-    }).catch((error) => {
-      if (!active) return;
-      setJeRate('');
-      setJeRateStatus(error instanceof Error ? `${error.message} Maintain a verified rate in Treasury.` : 'RBZ lookup failed. Maintain a verified rate in Treasury.');
-    });
-    return () => { active = false; };
-  }, [jeDate, jeCurrency, baseCurrency]);
 
   useEffect(() => {
     if (!navIntent || navIntent.page !== 'accounting') return;
@@ -367,260 +303,7 @@ export function AccountingView({
     }
   };
 
-  const jeDr = jeLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
-  const jeCr = jeLines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
-  const parsedRate = Number(jeRate);
-  const visibleDimensions = dimensions.filter((dimension) =>
-    !['department', 'project', 'product'].includes(dimension.code.toLowerCase()) &&
-    !['department', 'project', 'product'].includes(dimension.name.toLowerCase())
-  );
-  const jeRateOptions = exchangeRates
-    .filter((rate) => rate.rate_date === jeDate && rate.base_currency === baseCurrency && rate.transaction_currency === jeCurrency)
-    .sort((a, b) => b.id - a.id);
-  const jeTaxTotal = jeLines.reduce((sum, line) => {
-    const taxCode = taxCodes.find((item) => item.id === Number(line.tax_code_id));
-    if (!taxCode) return sum;
-    const grossCents = Math.round(Math.max(Number(line.debit) || 0, Number(line.credit) || 0) * 100);
-    return sum + Math.round(grossCents * taxCode.rate_percent / (100 + taxCode.rate_percent));
-  }, 0);
-  const jeBaseDr = jeLines.reduce((sum, line) => sum + Math.round((Number(line.debit) || 0) * 100 * (Number.isFinite(parsedRate) ? parsedRate : 0)), 0);
-  const jeBaseCr = jeLines.reduce((sum, line) => sum + Math.round((Number(line.credit) || 0) * 100 * (Number.isFinite(parsedRate) ? parsedRate : 0)), 0);
-  const jeBalanced = Math.round(jeDr * 100) === Math.round(jeCr * 100) &&
-    Math.round(jeDr * 100) > 0 && jeBaseDr === jeBaseCr && parsedRate > 0;
 
-  const journalRequestBody = () => ({
-    entry_date: jeDate,
-    description: jeDesc,
-    reference: jeRef,
-    currency_code: jeCurrency,
-    exchange_rate: Number(jeRate),
-    auto_reverse_date: jeAutoReverseDate || null,
-    lines: jeLines.filter((line) => line.account || line.debit || line.credit || line.memo),
-  });
-
-  const normalizeAccount = (value: string) => {
-    const account = accounts.find((item) =>
-      item.code.toLowerCase() === value.trim().toLowerCase() ||
-      item.name.toLowerCase() === value.trim().toLowerCase()
-    );
-    if (!account) throw new Error(`Unknown GL account '${value}'.`);
-    return account.code;
-  };
-
-  const parseImportAmount = (value: string, field: string) => {
-    const normalized = value.trim().replace(/[$,\s]/g, '');
-    if (!normalized) return 0;
-    const amount = Number(normalized);
-    if (!Number.isFinite(amount) || amount < 0) throw new Error(`${field} must be a non-negative number.`);
-    return amount;
-  };
-
-  const parseJournalImport = async (rows: Array<Record<string, string>>): Promise<JournalDraft[]> => {
-    if (rows.length === 0) throw new Error('No journal rows found in the import file.');
-    const groups = new Map<string, { header: Omit<JournalDraft, 'lines' | 'exchange_rate'> & { exchange_rate?: number }; lines: JournalLineDraft[] }>();
-    for (const [index, row] of rows.entries()) {
-      const date = row.entry_date || row.date || '';
-      const description = row.description || row.narration || '';
-      const reference = row.reference || '';
-      const key = row.journal_key || row.transaction_id || `${date}|${reference}|${description}`;
-      if (!date || !description || !key) throw new Error(`Import row ${index + 2}: journal key, date, and description are required.`);
-      const currency = (row.currency_code || baseCurrency).trim().toUpperCase();
-      const rawRate = row.exchange_rate?.trim();
-      const exchangeRate = rawRate ? Number(rawRate) : undefined;
-      if (exchangeRate !== undefined && (!Number.isFinite(exchangeRate) || exchangeRate <= 0)) {
-        throw new Error(`Import row ${index + 2}: exchange rate must be positive.`);
-      }
-      const header = {
-        entry_date: date,
-        description,
-        reference,
-        currency_code: currency,
-        auto_reverse_date: row.auto_reverse_date || null,
-        exchange_rate: exchangeRate,
-      };
-      let group = groups.get(key);
-      if (!group) {
-        group = { header, lines: [] };
-        groups.set(key, group);
-      } else if (
-        group.header.entry_date !== header.entry_date ||
-        group.header.description !== header.description ||
-        group.header.reference !== header.reference ||
-        group.header.currency_code !== header.currency_code ||
-        (group.header.exchange_rate && exchangeRate && group.header.exchange_rate !== exchangeRate) ||
-        group.header.auto_reverse_date !== header.auto_reverse_date
-      ) {
-        throw new Error(`Import row ${index + 2}: rows sharing journal key '${key}' must have identical header values and exchange rate.`);
-      } else if (!group.header.exchange_rate && exchangeRate) {
-        group.header.exchange_rate = exchangeRate;
-      }
-
-      const locationText = row.location || row.branch || '';
-      const location = locationText
-        ? locations.find((item) => item.toLowerCase() === locationText.trim().toLowerCase())
-        : '';
-      if (locationText && !location) throw new Error(`Import row ${index + 2}: unknown branch/location '${locationText}'.`);
-      const centerText = row.cost_center || row.cost_center_id || '';
-      const center = centerText
-        ? costCenters.find((item) => String(item.id) === centerText.trim() || item.name.toLowerCase() === centerText.trim().toLowerCase())
-        : undefined;
-      if (centerText && !center) throw new Error(`Import row ${index + 2}: unknown cost center '${centerText}'.`);
-      const taxText = (row.tax_code || row.tax_code_id || '').trim();
-      const taxCode = taxText
-        ? taxCodes.find((item) => String(item.id) === taxText || item.code.toLowerCase() === taxText.toLowerCase())
-        : undefined;
-      if (taxText && !taxCode) throw new Error(`Import row ${index + 2}: unknown tax code '${taxText}'.`);
-      const dimensionValues: Record<string, string> = {};
-      for (const dimension of dimensions) {
-        const value = row[dimension.code] || row[dimension.name.toLowerCase().replace(/\s+/g, '_')] || '';
-        if (value) dimensionValues[dimension.code] = value;
-      }
-      group.lines.push({
-        account: normalizeAccount(row.account || row.account_code || ''),
-        debit: String(parseImportAmount(row.debit || '', `Import row ${index + 2} debit`)),
-        credit: String(parseImportAmount(row.credit || '', `Import row ${index + 2} credit`)),
-        memo: row.memo || row.line_description || '',
-        location: location || '',
-        cost_center_id: center ? String(center.id) : '',
-        tax_code_id: taxCode ? String(taxCode.id) : '',
-        dimensions: dimensionValues,
-      });
-    }
-
-    const result: JournalDraft[] = [];
-    for (const group of groups.values()) {
-      let rate = group.header.exchange_rate;
-      if (group.header.currency_code === baseCurrency) {
-        rate = 1;
-      } else if (!rate) {
-        const lookup = await apiFetch<any>('/api/accounting/exchange-rates/lookup', {
-          method: 'POST',
-          json: { rate_date: group.header.entry_date, transaction_currency: group.header.currency_code },
-        });
-        rate = Number(lookup.rate);
-      }
-      const journal: JournalDraft = { ...group.header, exchange_rate: Number(rate), lines: group.lines };
-      journal.preview = await apiFetch<any>('/api/accounting/journal-entry/preview', {
-        method: 'POST',
-        json: journal,
-      });
-      result.push(journal);
-    }
-    return result;
-  };
-
-  const importJournalCsv = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.currentTarget.files?.[0];
-    event.currentTarget.value = '';
-    if (!file) return;
-    setImportBusy(true);
-    try {
-      const rows = parseCsvText(await file.text());
-      const parsed = await parseJournalImport(rows);
-      setImportedJournals(parsed);
-      onToast('success', `Loaded ${parsed.length} journal(s) from CSV. Review the batch before submitting.`);
-    } catch (error) {
-      onToast('error', error instanceof Error ? error.message : 'Journal CSV import failed.');
-    } finally {
-      setImportBusy(false);
-    }
-  };
-
-  const submitImportedJournals = async () => {
-    setImportBusy(true);
-    try {
-      await apiFetch('/api/accounting/journal-batch', {
-        method: 'POST',
-        json: { entries: importedJournals.map(({ preview: _preview, ...entry }) => entry) },
-      });
-      onToast('success', `${importedJournals.length} imported journal(s) submitted for independent approval.`);
-      setImportedJournals([]);
-    } catch (error) {
-      onToast('error', error instanceof Error ? error.message : 'Unable to submit imported journals.');
-    } finally {
-      setImportBusy(false);
-    }
-  };
-
-  const downloadJournalTemplate = () => {
-    const template = [
-      'journal_key,entry_date,reference,description,currency_code,exchange_rate,auto_reverse_date,account,debit,credit,location,cost_center,tax_code',
-    ].join('\r\n');
-    const blob = new Blob([template], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'journal-import-template.csv';
-    link.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleJournalGridPaste = (event: React.ClipboardEvent<HTMLTableElement>) => {
-    const text = event.clipboardData.getData('text/plain');
-    const target = event.target as HTMLElement;
-    const cell = target.closest('td');
-    if (!text.includes('\t') || !cell || cell.dataset.col !== '2') return;
-    event.preventDefault();
-    const firstLine = text.split(/\r?\n/, 1)[0].toLowerCase();
-    const columns = 'account\tlocation\tcost_center\tdebit\tcredit\tmemo';
-    const rows = parseCsvText(firstLine.includes('account') ? text : `${columns}\n${text}`, '\t');
-    const start = Number(target.closest('tr')?.dataset.row || 0);
-    let pastedLines: JournalLineDraft[];
-    try {
-      pastedLines = rows.map((row) => {
-        const centerText = row.cost_center || row.cost_center_id || '';
-        const center = costCenters.find((item) => String(item.id) === centerText.trim() || item.name.toLowerCase() === centerText.trim().toLowerCase());
-        return {
-          ...emptyJournalLine(),
-          account: row.account ? normalizeAccount(row.account) : '',
-          location: row.location || '',
-          cost_center_id: center ? String(center.id) : '',
-          debit: row.debit || '',
-          credit: row.credit || '',
-          memo: row.memo || '',
-        };
-      });
-    } catch (error) {
-      onToast('error', error instanceof Error ? error.message : 'Unable to paste journal rows.');
-      return;
-    }
-    setJeLines((current) => {
-      const next = [...current];
-      pastedLines.forEach((line, offset) => { next[start + offset] = line; });
-      while (next.length < start + pastedLines.length) next.push(emptyJournalLine());
-      return next;
-    });
-  };
-
-  const handleJournalGridKeyDown = (event: React.KeyboardEvent<HTMLTableElement>) => {
-    const target = event.target as HTMLElement;
-    const row = Number(target.closest('tr')?.dataset.row);
-    const col = Number(target.closest('td')?.dataset.col);
-    if (!Number.isInteger(row) || !Number.isInteger(col)) return;
-    if (event.ctrlKey && event.key.toLowerCase() === 'd') {
-      event.preventDefault();
-      setJeLines((current) => [...current.slice(0, row + 1), { ...current[row], dimensions: { ...current[row].dimensions } }, ...current.slice(row + 1)]);
-      return;
-    }
-    if (!['Enter', 'ArrowDown', 'ArrowUp'].includes(event.key)) return;
-    if (target.tagName === 'SELECT') return;
-    event.preventDefault();
-    const movingUp = event.key === 'ArrowUp' || (event.key === 'Enter' && event.shiftKey);
-    const nextRow = row + (movingUp ? -1 : 1);
-    if (nextRow >= jeLines.length) {
-      setJeLines((current) => [...current, emptyJournalLine()]);
-      window.setTimeout(() => {
-        const table = target.closest('table');
-        table?.querySelector<HTMLElement>(`tr[data-row="${nextRow}"] td[data-col="${col}"] input, tr[data-row="${nextRow}"] td[data-col="${col}"] select`)?.focus();
-      });
-      return;
-    }
-    const clampedNextRow = Math.max(0, nextRow);
-    window.setTimeout(() => {
-      const table = target.closest('table');
-      table?.querySelector<HTMLElement>(`tr[data-row="${clampedNextRow}"] td[data-col="${col}"] input, tr[data-row="${clampedNextRow}"] td[data-col="${col}"] select`)?.focus();
-    });
-  };
 
   const previewFxRevaluation = async () => {
     setFxPreviewBusy(true);
@@ -663,114 +346,7 @@ export function AccountingView({
     }
   };
 
-  const previewJournal = async (showModal = true) => {
-    try {
-      const preview = await apiFetch<any>('/api/accounting/journal-entry/preview', {
-        method: 'POST',
-        json: journalRequestBody(),
-      });
-      setJournalPreview(preview);
-      if (showModal) setPreviewModalOpen(true);
-      return preview;
-    } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Journal preview failed.');
-      return null;
-    }
-  };
 
-  useEffect(() => {
-    if (tab !== 'journal' || journalSubtab !== 'batch') {
-      setJournalPreviewLoading(false);
-      return;
-    }
-    const hasInput = Boolean(
-      jeDesc.trim() ||
-      jeRef.trim() ||
-      jeLines.some((line) => line.account || line.debit || line.credit || line.memo || line.location || line.cost_center_id || Object.values(line.dimensions).some(Boolean))
-    );
-    if (!hasInput) {
-      setJournalPreview(null);
-      setJournalPreviewLoading(false);
-      return;
-    }
-
-    let active = true;
-    setJournalPreviewLoading(true);
-    const timer = window.setTimeout(async () => {
-      try {
-        const preview = await apiFetch<any>('/api/accounting/journal-entry/preview', {
-          method: 'POST',
-          json: journalRequestBody(),
-        });
-        if (active) setJournalPreview(preview);
-      } catch (err) {
-        if (active) {
-          setJournalPreview({
-            valid: false,
-            debit_total: 0,
-            credit_total: 0,
-            errors: [err instanceof Error ? err.message : 'Journal pre-flight failed.'],
-          });
-        }
-      } finally {
-        if (active) setJournalPreviewLoading(false);
-      }
-    }, 300);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [tab, journalSubtab, jeDate, jeDesc, jeRef, jeLines, jeCurrency, jeRate, jeAutoReverseDate]);
-
-  const uploadJournalEvidenceFiles = async (files: File[]) => {
-    setJournalBusy(true);
-    try {
-      for (const file of files) {
-        if (file.size > 5 * 1024 * 1024) throw new Error(`${file.name} exceeds the 5 MB evidence limit.`);
-        const base64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onerror = () => reject(new Error(`Unable to read ${file.name}.`));
-          reader.onload = () => {
-            const result = String(reader.result || '');
-            const encoded = result.slice(result.indexOf(',') + 1);
-            if (!encoded) reject(new Error(`Unable to read ${file.name}.`));
-            else resolve(encoded);
-          };
-          reader.readAsDataURL(file);
-        });
-        const uploaded = await apiFetch<{ id: number; filename: string; size_bytes: number }>('/api/accounting/evidence', {
-          method: 'POST',
-          json: { filename: file.name, base64 },
-        });
-        setJournalEvidence((current) => [...current, uploaded]);
-      }
-    } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Evidence upload failed.');
-    } finally {
-      setJournalBusy(false);
-    }
-  };
-
-  const handleEvidenceFiles = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.currentTarget.files || []);
-    event.currentTarget.value = '';
-    await uploadJournalEvidenceFiles(files);
-  };
-
-  const handleEvidenceDrop = (event: React.DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    if (journalBusy) return;
-    void uploadJournalEvidenceFiles(Array.from(event.dataTransfer.files || []));
-  };
-
-  const removeJournalEvidence = async (id: number) => {
-    try {
-      await apiFetch(`/api/accounting/evidence/${id}`, { method: 'DELETE' });
-      setJournalEvidence((current) => current.filter((evidence) => evidence.id !== id));
-    } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Unable to remove evidence.');
-    }
-  };
 
   const requestJournalReversal = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -793,50 +369,7 @@ export function AccountingView({
     }
   };
 
-  const submitJournal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      setJournalBusy(true);
-      const preview = await previewJournal(false);
-      if (!preview?.valid) return;
-      await apiFetch('/api/accounting/journal-entry', {
-        method: 'POST',
-        json: { ...journalRequestBody(), evidence_ids: journalEvidence.map((item) => item.id) },
-      });
-      onToast('success', 'Journal submitted for independent approval.');
-      setJeDesc('');
-      setJeRef(createJournalReference());
-      setJeDate(today);
-      setJeCurrency(baseCurrency);
-      setJeRate('1');
-      setJeAutoReverseDate('');
-      setJournalEvidence([]);
-      setJournalPreview(null);
-      setJeLines([emptyJournalLine(), emptyJournalLine()]);
-      localStorage.removeItem(`mf_gl_journal_draft_${user.id}`);
-    } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Journal entry failed.');
-    } finally {
-      setJournalBusy(false);
-    }
-  };
 
-  const saveJournalDraftLocally = () => {
-    try {
-      localStorage.setItem(`mf_gl_journal_draft_${user.id}`, JSON.stringify({
-        entry_date: jeDate,
-        description: jeDesc,
-        reference: jeRef,
-        currency_code: jeCurrency,
-        exchange_rate: jeRate,
-        auto_reverse_date: jeAutoReverseDate,
-        lines: jeLines,
-      }));
-      onToast('success', 'Draft saved in this browser. It has not been submitted for approval.');
-    } catch (error) {
-      onToast('error', error instanceof Error ? `Unable to save draft: ${error.message}` : 'Unable to save the journal draft.');
-    }
-  };
 
   const openBudgetEditor = async (b?: any) => {
     if (b) {
@@ -931,7 +464,7 @@ export function AccountingView({
         method: 'POST',
         json: { date_from: finFrom, date_to: finTo },
       });
-      onToast('success', `Period closed to 3200 P&L Account (Net Income: ${fmtMoney(res.net_income)}).`);
+      onToast('success', `Period closed to 3200 P&L Account (Net Income: ${fmtBase(res.net_income)}).`);
       setCloseOpen(false);
       loadFinancials(finTab);
     } catch (err) {
@@ -985,8 +518,8 @@ export function AccountingView({
     { id: 'financials', label: 'Financial Statements' },
     ...(isAdmin ? [{ id: 'coa', label: 'Chart of Accounts' }] : []),
     { id: 'postings', label: 'Recent Postings' },
+    { id: 'settings', label: 'Accounting Settings' },
   ];
-  const importedBatchValid = importedJournals.length > 0 && importedJournals.every((journal) => journal.preview?.valid);
   const dimensionSummary = dimensions.flatMap((dimension) => {
     const values = new Map<string, { dimension: string; value: string; debit: number; credit: number; lines: number }>();
     for (const entry of postings.all_entries || []) {
@@ -1056,7 +589,7 @@ export function AccountingView({
                 </select>
               </div>
               <div>
-                <label className={labelCls}>Amount ($) *</label>
+                <label className={labelCls}>Amount ({baseCurrency}) *</label>
                 <MoneyInput value={qpAmount} onChange={setQpAmount} />
               </div>
               <div>
@@ -1101,7 +634,7 @@ export function AccountingView({
                 </select>
               </div>
               <div>
-                <label className={labelCls}>Amount ($) *</label>
+                <label className={labelCls}>Amount ({baseCurrency}) *</label>
                 <MoneyInput value={expAmount} onChange={setExpAmount} />
               </div>
               <div>
@@ -1171,8 +704,8 @@ export function AccountingView({
               { key: 'dimension', label: 'Dimension' },
               { key: 'value', label: 'Value' },
               { key: 'lines', label: 'Lines', align: 'right' },
-              { key: 'debit', label: 'Debits', align: 'right', render: (row) => fmtMoney(row.debit) },
-              { key: 'credit', label: 'Credits', align: 'right', render: (row) => fmtMoney(row.credit) },
+              { key: 'debit', label: 'Debits', align: 'right', render: (row) => fmtBase(row.debit) },
+              { key: 'credit', label: 'Credits', align: 'right', render: (row) => fmtBase(row.credit) },
             ]}
             emptyText="No dimensional activity in the current register range. Configure dimensions and assign values on journal lines."
           />
@@ -1210,7 +743,7 @@ export function AccountingView({
             columns={[
               { key: 'group', label: 'Posting Group' },
               { key: 'count', label: 'Posted Journals', align: 'right' },
-              { key: 'debit', label: 'Total Debit Impact', align: 'right', render: (row) => fmtMoney(row.debit) },
+              { key: 'debit', label: 'Total Debit Impact', align: 'right', render: (row) => fmtBase(row.debit) },
             ]}
             emptyText="Posting groups will appear after operational transactions have been posted."
           />
@@ -1224,7 +757,15 @@ export function AccountingView({
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">Periods &amp; Controls</h3>
               <p className="text-xs text-slate-500">Posting is blocked for dates inside closed accounting periods.</p>
             </div>
-            {isAdmin && <span className="text-xs text-slate-500">Create / reopen periods in Institution Settings → Accounting Periods</span>}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setTab('settings')}
+                className="text-xs font-semibold text-blue-600 hover:underline dark:text-[#60A5FA]"
+              >
+                Manage periods in Accounting Settings →
+              </button>
+            )}
           </div>
           <DataTable<any>
             rowKey={(period) => period.id}
@@ -1241,346 +782,31 @@ export function AccountingView({
       )}
 
       {tab === 'journal' && journalSubtab === 'batch' && (
-        <form onSubmit={submitJournal} className="space-y-3">
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-[#1E3552] dark:bg-[#0E1C2E]">
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-              <div className="lg:col-span-3">
-                <label className={labelCls}>Reference for this transaction</label>
-                <input required value={jeRef} onChange={(event) => setJeRef(event.target.value)} className={`${inputCls} !py-2`} maxLength={80} />
-              </div>
-              <div className="lg:col-span-6">
-                <label className={labelCls}>Narration / Description for this transaction</label>
-                <input value={jeDesc} onChange={(event) => setJeDesc(event.target.value)} className={`${inputCls} !py-2`} placeholder="e.g. Month-end operating accruals" required />
-              </div>
-              <div className="lg:col-span-3">
-                <label className="mb-1 flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  <input type="checkbox" checked={Boolean(jeAutoReverseDate)} onChange={(event) => setJeAutoReverseDate(event.target.checked ? jeDate : '')} />
-                  Auto-reverse on
-                </label>
-                <input type="date" min={jeDate} value={jeAutoReverseDate} onChange={(event) => setJeAutoReverseDate(event.target.value)} disabled={!jeAutoReverseDate} className={`${inputCls} !py-2 disabled:opacity-50`} />
-              </div>
-            </div>
-            <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-100 pt-3 text-xs dark:border-slate-800 sm:grid-cols-3">
-              <div>
-                <label className={labelCls}>Posting Date for this transaction</label>
-                <input type="date" value={jeDate} onChange={(event) => setJeDate(event.target.value)} className={`${inputCls} !py-1.5`} required />
-              </div>
-              <div>
-                <label className={labelCls}>Transaction Currency</label>
-                <select value={jeCurrency} onChange={(event) => setJeCurrency(event.target.value)} className={`${inputCls} !py-1.5`} required>
-                  {SUPPORTED_CURRENCIES.filter((currency) => currency.code !== baseCurrency).map((currency) => (
-                    <option key={currency.code} value={currency.code}>{currency.code} — {currency.name}</option>
-                  ))}
-                  <option value={baseCurrency}>{baseCurrency} — Functional / reporting currency</option>
-                </select>
-              </div>
-              <div>
-                <label className={labelCls}>Exchange Rate ({baseCurrency} per 1 {jeCurrency || 'FCY'})</label>
-                <select value={jeCurrency === baseCurrency ? '1' : jeRate} onChange={(event) => {
-                  setJeRate(event.target.value);
-                  const selectedRate = jeRateOptions.find((rate) => String(rate.rate) === event.target.value);
-                  if (selectedRate) setJeRateStatus(`${selectedRate.source} stored rate · ${selectedRate.rate} ${baseCurrency} per 1 ${jeCurrency}`);
-                }} className={`${inputCls} !py-1.5`} disabled={jeCurrency === baseCurrency} required>
-                  {jeCurrency === baseCurrency ? (
-                    <option value="1">1.000000 (functional currency)</option>
-                  ) : (
-                    <>
-                      <option value="">Select stored RBZ rate</option>
-                      {jeRateOptions.map((rate) => (
-                        <option key={rate.id} value={String(rate.rate)}>
-                          {Number(rate.rate).toLocaleString(undefined, { maximumFractionDigits: 8 })} · {rate.source}
-                        </option>
-                      ))}
-                    </>
-                  )}
-                </select>
-                {jeCurrency !== baseCurrency && <p className="mt-1 truncate text-[10px] text-slate-500">{jeRateStatus}</p>}
-              </div>
-            </div>
-            <div className="mt-2 flex flex-wrap items-center gap-x-2 text-[11px] text-slate-500">
-              <span>{new Date(`${jeDate}T00:00:00`).toLocaleDateString('en-GB')}</span>
-              <span>·</span>
-              <span className={accountingPeriods.find((period) => period.start_date <= jeDate && period.end_date >= jeDate)?.status === 'Closed' ? 'font-semibold text-rose-600' : 'text-amber-700'}>
-                {accountingPeriods.find((period) => period.start_date <= jeDate && period.end_date >= jeDate)?.status === 'Closed'
-                  ? 'Period closed'
-                  : accountingPeriods.find((period) => period.start_date <= jeDate && period.end_date >= jeDate)?.name || 'Period unconfigured'}
-              </span>
-              <span className="ml-auto">Reporting currency: {baseCurrency} · Rate is looked up for this transaction date</span>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" onClick={() => setJeLines((current) => [...current, emptyJournalLine()])} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0E1C2E] dark:text-slate-200">
-                <Plus className="h-3.5 w-3.5" /> Add Row
-              </button>
-              <button type="button" onClick={() => document.querySelector<HTMLElement>('[data-col="2"] input')?.focus()} className="rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0E1C2E] dark:text-slate-200">
-                Paste Excel / CSV
-              </button>
-              <label className="cursor-pointer rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0E1C2E] dark:text-slate-200">
-                <Upload className="mr-1 inline h-3.5 w-3.5" /> {importBusy ? 'Processing…' : 'Import CSV'}
-                <input type="file" accept=".csv,text/csv" className="hidden" onChange={importJournalCsv} disabled={!canEdit || importBusy} />
-              </label>
-              <button type="button" onClick={downloadJournalTemplate} className="rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0E1C2E] dark:text-slate-200">
-                Download Template
-              </button>
-            </div>
-            <span className="text-[10px] font-mono text-slate-400">Tab / Enter / Arrows · Ctrl+D Copy Down · Paste to GL Account</span>
-          </div>
-
-          <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900 dark:border-blue-900 dark:bg-blue-950/30 dark:text-blue-200">
-            Manual journals require independent approval. Control accounts are locked to automated posting groups. Each transaction uses the same reference and narration across its lines.
-          </div>
-          {importedJournals.length > 0 && (
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs dark:border-amber-900 dark:bg-amber-950/20">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <strong>{importedJournals.length} imported journal(s) ready for review</strong>
-                <div className="flex gap-2">
-                  <button type="button" onClick={() => setImportedJournals([])} className="rounded px-2 py-1 text-slate-600 hover:bg-white/50">Clear</button>
-                  {canEdit && <button type="button" onClick={submitImportedJournals} disabled={importBusy || !importedBatchValid} className="rounded bg-blue-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50">Submit batch for approval</button>}
-                </div>
-              </div>
-              <div className="max-h-40 space-y-1 overflow-y-auto">
-                {importedJournals.map((journal, index) => (
-                  <div key={`${journal.entry_date}-${journal.reference}-${index}`} className="flex flex-wrap gap-x-3">
-                    <span>{journal.entry_date}</span><span>{journal.reference || 'No reference'}</span><span>{journal.description}</span>
-                    <span>{journal.lines.length} lines</span><span>{journal.currency_code} @ {journal.exchange_rate}</span>
-                    <span className={journal.preview?.valid ? 'text-emerald-700' : 'text-rose-700'}>{journal.preview?.valid ? 'Pre-flight passed' : 'Pre-flight failed'}</span>
-                    <span>Dr {fmtMoney(journal.preview?.debit_total || 0)} / Cr {fmtMoney(journal.preview?.credit_total || 0)}</span>
-                    {journal.preview?.errors?.map((error: string, errorIndex: number) => <span key={errorIndex} className="basis-full text-rose-700">{error}</span>)}
-                    {journal.preview?.warnings?.map((warning: string, warningIndex: number) => <span key={`warning-${warningIndex}`} className="basis-full text-amber-700">{warning}</span>)}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#1E3552]">
-            <table className="min-w-[1700px] w-full text-[11px]" onPaste={handleJournalGridPaste} onKeyDown={handleJournalGridKeyDown}>
-              <thead className="bg-slate-50 dark:bg-[#14263D] text-slate-600 dark:text-[#8DA6C4] text-xs uppercase">
-                <tr>
-                  <th className="w-8 px-2 py-1.5 text-right">#</th>
-                  <th className="px-2 py-1.5 text-left">Posting Date</th>
-                  <th className="px-2 py-1.5 text-left">Reference</th>
-                  <th className="px-2 py-1.5 text-left">GL Account</th>
-                  <th className="px-2 py-1.5 text-left">Description / Narration</th>
-                  <th className="px-2 py-1.5 text-center">CCY</th>
-                  <th className="px-2 py-1.5 text-right">FX Rate</th>
-                  <th className="px-2 py-1.5 text-right">Dr ({jeCurrency})</th>
-                  <th className="px-2 py-1.5 text-right">Cr ({jeCurrency})</th>
-                  <th className="px-2 py-1.5 text-right">Dr ({baseCurrency})</th>
-                  <th className="px-2 py-1.5 text-right">Cr ({baseCurrency})</th>
-                  <th className="px-2 py-1.5 text-center">Tax</th>
-                  <th className="px-2 py-1.5 text-left">Branch</th>
-                  <th className="px-2 py-1.5 text-left">Cost Center</th>
-                  {visibleDimensions.map((dimension) => <th key={dimension.code} className="px-2 py-1.5 text-left">{dimension.name}</th>)}
-                  <th className="px-2 py-1.5" />
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-[#172C47]">
-                {jeLines.map((line, i) => (
-                  <tr key={i} data-row={i}>
-                    <td className="px-2 py-1 text-right font-mono text-slate-400">{i + 1}</td>
-                    <td className="px-2 py-1 whitespace-nowrap text-slate-600 dark:text-slate-300">{new Date(`${jeDate}T00:00:00`).toLocaleDateString('en-GB')}</td>
-                    <td className="px-2 py-1 whitespace-nowrap font-mono text-slate-600 dark:text-slate-300">{jeRef || '—'}</td>
-                    <td className="p-1" data-col="2">
-                      <input
-                        list={`gl-account-options-${i}`}
-                        value={line.account}
-                        onChange={(e) => setJeLines((current) => current.map((item, index) => index === i ? { ...item, account: e.target.value } : item))}
-                        className={`${inputCls} min-w-40 !rounded-md !px-2 !py-1 text-xs`}
-                        placeholder="Code or account"
-                      />
-                      <datalist id={`gl-account-options-${i}`}>
-                        {accounts.filter((account) => !account.is_control).map((account) => (
-                          <option key={account.id} value={account.code}>{account.name}</option>
-                        ))}
-                      </datalist>
-                    </td>
-                    <td className="px-2 py-1 text-slate-600 dark:text-slate-300">{jeDesc || '—'}</td>
-                    <td className="px-2 py-1 text-center font-mono">{jeCurrency}</td>
-                    <td className="px-2 py-1 text-right font-mono">{Number(jeRate) > 0 ? Number(jeRate).toLocaleString(undefined, { maximumFractionDigits: 6 }) : '—'}</td>
-                    <td className="w-28 p-1" data-col="6">
-                      <MoneyInput value={line.debit} onChange={(value) => setJeLines((current) => current.map((item, index) => index === i ? { ...item, debit: value } : item))} className="!rounded-md !px-2 !py-1 text-right text-xs" />
-                    </td>
-                    <td className="w-28 p-1" data-col="7">
-                      <MoneyInput value={line.credit} onChange={(value) => setJeLines((current) => current.map((item, index) => index === i ? { ...item, credit: value } : item))} className="!rounded-md !px-2 !py-1 text-right text-xs" />
-                    </td>
-                    <td className="px-2 py-1 text-right font-mono text-slate-500">{line.debit && Number(jeRate) > 0 ? fmtMoney(Math.round(Number(line.debit) * 100 * Number(jeRate)), '') : '—'}</td>
-                    <td className="px-2 py-1 text-right font-mono text-slate-500">{line.credit && Number(jeRate) > 0 ? fmtMoney(Math.round(Number(line.credit) * 100 * Number(jeRate)), '') : '—'}</td>
-                    <td className="p-1">
-                      <select
-                        value={line.tax_code_id || ''}
-                        onChange={(event) => setJeLines((current) => current.map((item, index) => index === i ? { ...item, tax_code_id: event.target.value } : item))}
-                        className={`${inputCls} min-w-28 !rounded-md !px-2 !py-1 text-xs`}
-                        aria-label={`Tax code for line ${i + 1}`}
-                      >
-                        <option value="">No tax</option>
-                        {taxCodes.map((taxCode) => (
-                          <option key={taxCode.id} value={taxCode.id}>{taxCode.code} · {taxCode.rate_percent}%</option>
-                        ))}
-                      </select>
-                    </td>
-                    <td className="p-1" data-col="11">
-                      <select
-                        value={line.location}
-                        onChange={(e) => setJeLines((current) => current.map((item, index) => index === i ? { ...item, location: e.target.value } : item))}
-                        className={`${inputCls} min-w-32 !rounded-md !px-2 !py-1 text-xs`}
-                      >
-                        <option value="">Unallocated</option>
-                        {locations.map((location) => <option key={location} value={location}>{location}</option>)}
-                      </select>
-                    </td>
-                    <td className="p-1" data-col="12">
-                      <select
-                        value={line.cost_center_id}
-                        onChange={(e) => setJeLines((current) => current.map((item, index) => index === i ? { ...item, cost_center_id: e.target.value } : item))}
-                        className={`${inputCls} min-w-32 !rounded-md !px-2 !py-1 text-xs`}
-                      >
-                        <option value="">Unallocated</option>
-                        {costCenters.map((center) => <option key={center.id} value={center.id}>{center.name}</option>)}
-                      </select>
-                    </td>
-                    {visibleDimensions.map((dimension, dimensionIndex) => (
-                      <td className="p-1" data-col={dimensionIndex + 13} key={dimension.code}>
-                        <input
-                          value={line.dimensions[dimension.code] || ''}
-                          onChange={(event) => setJeLines((current) => current.map((item, index) => index === i ? {
-                            ...item,
-                            dimensions: { ...item.dimensions, [dimension.code]: event.target.value },
-                          } : item))}
-                          className={`${inputCls} min-w-28 !rounded-md !px-2 !py-1 text-xs`}
-                          maxLength={100}
-                          aria-label={`${dimension.name} for line ${i + 1}`}
-                        />
-                      </td>
-                    ))}
-                    <td className="p-1 text-center" data-col={13 + visibleDimensions.length}>
-                      {jeLines.length > 2 && (
-                        <button
-                          type="button"
-                          onClick={() => setJeLines((current) => current.filter((_, index) => index !== i))}
-                          className="p-1.5 rounded bg-rose-50 dark:bg-[#3E181E] text-rose-600 dark:text-[#F87171]"
-                          aria-label={`Remove journal line ${i + 1}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(300px,0.8fr)_minmax(420px,1.6fr)]">
-            <div
-              onDragOver={(event) => event.preventDefault()}
-              onDrop={handleEvidenceDrop}
-              className="rounded-lg border border-dashed border-slate-300 bg-white p-3 dark:border-slate-600 dark:bg-[#0E1C2E]"
-            >
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">Supporting Evidence</span>
-                <label className="cursor-pointer rounded border border-slate-300 px-2.5 py-1 text-[11px] font-semibold dark:border-slate-600">
-                  Browse files
-                  <input type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.txt,.csv" onChange={handleEvidenceFiles} disabled={journalBusy} className="hidden" />
-                </label>
-              </div>
-              <p className="text-[11px] text-slate-500">Drag and drop invoices or schedules here · PDF, PNG, JPEG, CSV, TXT · 5 MB max</p>
-              {journalEvidence.length > 0 && (
-                <ul className="mt-2 space-y-1">
-                  {journalEvidence.map((item) => (
-                    <li key={item.id} className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="truncate">{item.filename} ({(item.size_bytes / 1024).toFixed(0)} KB)</span>
-                      <button type="button" onClick={() => removeJournalEvidence(item.id)} disabled={journalBusy} className="text-rose-600 hover:underline">Remove</button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-
-            <div className={`rounded-lg border p-3 ${journalPreview?.valid ? 'border-emerald-200 bg-white dark:border-emerald-900 dark:bg-[#0E1C2E]' : 'border-slate-200 bg-white dark:border-[#1E3552] dark:bg-[#0E1C2E]'}`}>
-              <div className="flex items-center justify-between gap-2">
-                <strong className="text-xs uppercase tracking-wide text-slate-500">Transaction Balance &amp; Pre-Flight Checks</strong>
-                <span className={`text-xs font-semibold ${journalPreview?.errors?.length ? 'text-rose-600' : 'text-emerald-600'}`}>
-                  {journalPreviewLoading ? 'Checking…' : `${journalPreview?.errors?.length || 0} issue(s) blocking close`}
-                </span>
-              </div>
-              {journalPreview?.errors?.length > 0 && <ul className="mt-2 list-disc pl-5 text-xs text-rose-700">{journalPreview.errors.map((error: string, index: number) => <li key={index}>{error}</li>)}</ul>}
-              {journalPreview?.warnings?.length > 0 && <ul className="mt-2 list-disc pl-5 text-xs text-amber-700">{journalPreview.warnings.map((warning: string, index: number) => <li key={index}>{warning}</li>)}</ul>}
-              <p className="mt-2 text-[11px] text-slate-500">Closed-period, control-account, duplicate-reference and balancing checks run before submission.</p>
-            </div>
-          </div>
-
-          <p className="text-[10px] text-slate-500">Tab moves between cells · Enter / arrow keys navigate rows · Ctrl+D copies the selected line down · paste at GL Account</p>
-          <div className="sticky bottom-2 z-10 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white/95 p-3 shadow-lg backdrop-blur dark:border-[#1E3552] dark:bg-[#0E1C2E]/95">
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-              <span>Total Debits <strong className="font-mono text-slate-900 dark:text-white">{jeCurrency} {jeDr.toFixed(2)}</strong></span>
-              <span>Total Credits <strong className="font-mono text-slate-900 dark:text-white">{jeCurrency} {jeCr.toFixed(2)}</strong></span>
-              <span>Tax included <strong className="font-mono text-slate-900 dark:text-white">{jeCurrency} {(jeTaxTotal / 100).toFixed(2)}</strong></span>
-              <strong className={`rounded px-2 py-1 font-mono ${jeBalanced ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300' : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'}`}>
-                Out of Balance: {jeCurrency} {Math.abs(jeDr - jeCr).toFixed(2)}
-              </strong>
-              <span>Base out of balance: {baseCurrency} {fmtMoney(Math.abs(jeBaseDr - jeBaseCr), '')}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={saveJournalDraftLocally} className="rounded border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 dark:border-slate-600 dark:text-slate-200">Save Draft</button>
-              <button type="button" onClick={() => previewJournal(true)} disabled={journalBusy} className="rounded border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 dark:border-slate-600 dark:text-slate-200 disabled:opacity-50">Preview Posting</button>
-              {canEdit && <button type="submit" disabled={!jeBalanced || !journalPreview?.valid || journalPreviewLoading || journalBusy} className="rounded bg-blue-600 px-4 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">{journalBusy ? 'Working…' : 'Post Journal'}</button>}
-            </div>
-          </div>
-        </form>
+        <GlPostingWorkbench
+          userId={user.id}
+          canEdit={canEdit}
+          baseCurrency={baseCurrency}
+          currencySymbol={currencySymbol}
+          fxDisplayMode={fxDisplayMode}
+          requireTreasuryRate={requireTreasuryRate}
+          accounts={accounts}
+          locations={locations}
+          costCenters={costCenters}
+          dimensions={dimensions}
+          taxCodes={taxCodes}
+          accountingPeriods={accountingPeriods}
+          exchangeRates={exchangeRates}
+          onExchangeRatesChange={setExchangeRates}
+          onOpenSettings={() => setTab('settings')}
+          onToast={onToast}
+          onSubmitted={() => {
+            void loadBase();
+            apiFetch<any>(`/api/accounting/postings?date_from=${postFrom}&date_to=${postTo}`)
+              .then(setPostings)
+              .catch(() => {});
+          }}
+        />
       )}
-
-      <Modal open={previewModalOpen} title="Preview Posting" onClose={() => setPreviewModalOpen(false)} widthClass="max-w-6xl">
-        {journalPreview && (
-          <div className="space-y-4">
-            <div className={`rounded-lg border p-3 text-xs ${journalPreview.valid ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200' : 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200'}`}>
-              <strong>{journalPreview.valid ? 'Ready for approval' : 'Posting blocked by pre-flight checks'}</strong>
-              <span className="ml-3">Date {jeDate} · {jeRef || 'No reference'} · {jeDesc}</span>
-              {journalPreview.errors?.length > 0 && <ul className="mt-2 list-disc pl-5">{journalPreview.errors.map((error: string, index: number) => <li key={index}>{error}</li>)}</ul>}
-              {journalPreview.warnings?.length > 0 && <ul className="mt-2 list-disc pl-5">{journalPreview.warnings.map((warning: string, index: number) => <li key={index}>{warning}</li>)}</ul>}
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <div className="rounded border border-slate-200 p-3 text-xs dark:border-slate-700">
-                <strong>Totals ({jeCurrency})</strong><p className="mt-1">Dr {fmtMoney(journalPreview.debit_total, '')} · Cr {fmtMoney(journalPreview.credit_total, '')}</p>
-              </div>
-              <div className="rounded border border-slate-200 p-3 text-xs dark:border-slate-700">
-                <strong>Functional / reporting currency ({baseCurrency})</strong><p className="mt-1">Rate {jeRate || 'unavailable'} · Dr {fmtMoney(journalPreview.base_debit_total, '')} · Cr {fmtMoney(journalPreview.base_credit_total, '')}</p>
-              </div>
-              <div className="rounded border border-slate-200 p-3 text-xs dark:border-slate-700">
-                <strong>Tax / subledger impact</strong>
-                <p className="mt-1">Tax-inclusive gross amounts are split using selected tax codes. Direct subledger control-account postings are blocked.</p>
-                <p className="mt-1">Tax included: {jeCurrency} {fmtMoney(journalPreview.tax_total || 0, '')}</p>
-                {journalPreview.tax_breakdown?.map((tax: any) => (
-                  <p key={tax.tax_code_id}>{tax.code}: {jeCurrency} {fmtMoney(tax.amount, '')}</p>
-                ))}
-              </div>
-            </div>
-            <div className="max-h-[55vh] overflow-auto rounded-lg border border-slate-200 dark:border-[#1E3552]">
-              <table className="w-full min-w-[760px] text-xs">
-                <thead className="sticky top-0 bg-slate-50 text-slate-600 dark:bg-[#14263D] dark:text-[#8DA6C4]">
-                  <tr><th className="px-3 py-2 text-left">Account / Description</th><th className="px-3 py-2 text-left">Dimensions</th><th className="px-3 py-2 text-right">Txn Dr</th><th className="px-3 py-2 text-right">Txn Cr</th><th className="px-3 py-2 text-right">Base Dr</th><th className="px-3 py-2 text-right">Base Cr</th></tr>
-                </thead>
-                <tbody>
-                  {(journalPreview.lines || []).map((line: any, index: number) => (
-                    <tr key={`${line.account}-${index}`} className="border-t border-slate-100 dark:border-[#172C47]">
-                      <td className="px-3 py-2">{line.account} - {line.account_name}{line.memo ? <span className="block text-slate-500">{line.memo}</span> : null}</td>
-                      <td className="px-3 py-2 text-slate-500">
-                        {[line.location, line.cost_center_id ? costCenters.find((center) => center.id === line.cost_center_id)?.name : '', ...Object.entries(line.dimensions || {}).map(([key, value]) => `${dimensions.find((dimension) => dimension.code === key)?.name || key}: ${value}`)].filter(Boolean).join(' · ') || '—'}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtMoney(line.debit, '')}</td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtMoney(line.credit, '')}</td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtMoney(line.base_debit, '')}</td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtMoney(line.base_credit, '')}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-      </Modal>
 
       {(tab === 'fx-revaluation' || (tab === 'journal' && journalSubtab === 'fx')) && (
         <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-[#1E3552] dark:bg-[#0E1C2E]">
@@ -1641,7 +867,7 @@ export function AccountingView({
                 <div key={entry.currency} className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#1E3552]">
                   <div className="flex flex-wrap justify-between gap-2 bg-slate-50 px-3 py-2 text-xs dark:bg-[#14263D]">
                     <strong>{entry.currency} → {fxPreview.base_currency} @ {entry.exchange_rate}</strong>
-                    <span>Dr {fmtMoney(entry.debit_total)} · Cr {fmtMoney(entry.credit_total)}</span>
+                    <span>Dr {fmtBase(entry.debit_total)} · Cr {fmtBase(entry.credit_total)}</span>
                   </div>
                   <table className="w-full text-xs">
                     <thead><tr className="text-left text-slate-500"><th className="px-3 py-1">Account</th><th className="px-3 py-1 text-right">Debit</th><th className="px-3 py-1 text-right">Credit</th></tr></thead>
@@ -1650,8 +876,8 @@ export function AccountingView({
                         const account = accounts.find((item) => item.code === line.account);
                         return <tr key={`${line.account}-${index}`} className="border-t border-slate-100 dark:border-[#172C47]">
                           <td className="px-3 py-1">{line.account} - {account?.name || 'Unknown account'}</td>
-                          <td className="px-3 py-1 text-right font-mono">{line.debit ? fmtMoney(line.debit) : '—'}</td>
-                          <td className="px-3 py-1 text-right font-mono">{line.credit ? fmtMoney(line.credit) : '—'}</td>
+                          <td className="px-3 py-1 text-right font-mono">{line.debit ? fmtBase(line.debit) : '—'}</td>
+                          <td className="px-3 py-1 text-right font-mono">{line.credit ? fmtBase(line.credit) : '—'}</td>
                         </tr>;
                       })}
                     </tbody>
@@ -1691,8 +917,8 @@ export function AccountingView({
             columns={[
               { key: 'year', label: 'Year' },
               { key: 'name', label: 'Budget Name', render: (r) => <span className="font-semibold text-slate-900 dark:text-white">{r.name}</span> },
-              { key: 'total_income_budget', label: 'Income Budget', align: 'right', render: (r) => fmtMoney(r.total_income_budget) },
-              { key: 'total_expense_budget', label: 'Expense Budget', align: 'right', render: (r) => fmtMoney(r.total_expense_budget) },
+              { key: 'total_income_budget', label: 'Income Budget', align: 'right', render: (r) => fmtBase(r.total_income_budget) },
+              { key: 'total_expense_budget', label: 'Expense Budget', align: 'right', render: (r) => fmtBase(r.total_expense_budget) },
               { key: 'notes', label: 'Notes' },
             ]}
             renderActions={(b) => (
@@ -1760,7 +986,7 @@ export function AccountingView({
             {reconData && (
               <div className="space-y-3">
                 <div className="text-xs font-semibold text-blue-600 dark:text-[#60A5FA]">
-                  {reconData.period_label} ({reconData.date_from} to {reconData.date_to}) — Net Budget: {fmtMoney(reconData.net_budgeted)} | Net Actual: {fmtMoney(reconData.net_actual)}
+                  {reconData.period_label} ({reconData.date_from} to {reconData.date_to}) — Net Budget: {fmtBase(reconData.net_budgeted)} | Net Actual: {fmtBase(reconData.net_actual)}
                 </div>
                 <DataTable<any>
                   rowKey={(_r, i) => i}
@@ -1769,9 +995,9 @@ export function AccountingView({
                   columns={[
                     { key: 'section', label: 'Section' },
                     { key: 'label', label: 'Line Item' },
-                    { key: 'budgeted_full_year', label: 'Full Year', align: 'right', render: (r) => fmtMoney(r.budgeted_full_year) },
-                    { key: 'budgeted_to_date', label: 'Budgeted', align: 'right', render: (r) => fmtMoney(r.budgeted_to_date) },
-                    { key: 'actual_to_date', label: 'Actual', align: 'right', render: (r) => r.actual_to_date !== null ? fmtMoney(r.actual_to_date) : '-' },
+                    { key: 'budgeted_full_year', label: 'Full Year', align: 'right', render: (r) => fmtBase(r.budgeted_full_year) },
+                    { key: 'budgeted_to_date', label: 'Budgeted', align: 'right', render: (r) => fmtBase(r.budgeted_to_date) },
+                    { key: 'actual_to_date', label: 'Actual', align: 'right', render: (r) => r.actual_to_date !== null ? fmtBase(r.actual_to_date) : '-' },
                     {
                       key: 'variance',
                       label: 'Variance',
@@ -1779,7 +1005,7 @@ export function AccountingView({
                       render: (r) =>
                         r.variance !== null ? (
                           <span className={r.variance >= 0 ? 'text-emerald-600 dark:text-[#4ADE80]' : 'text-rose-600 dark:text-[#F87171]'}>
-                            {fmtMoney(r.variance)}
+                            {fmtBase(r.variance)}
                           </span>
                         ) : (
                           '-'
@@ -1858,12 +1084,12 @@ export function AccountingView({
                     className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
                   >
                     <span className="text-slate-800 dark:text-[#E6EEF8]">{l.code} - {l.name}</span>
-                    <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(l.amount)}</span>
+                    <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtBase(l.amount)}</span>
                   </button>
                 ))}
                 <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2">
                   <span>Total Income</span>
-                  <span className="font-mono tabular-nums">{fmtMoney(finData.total_income)}</span>
+                  <span className="font-mono tabular-nums">{fmtBase(finData.total_income)}</span>
                 </div>
               </div>
               <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-2">
@@ -1879,16 +1105,16 @@ export function AccountingView({
                     className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
                   >
                     <span className="text-slate-800 dark:text-[#E6EEF8]">{l.code} - {l.name}</span>
-                    <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(l.amount)}</span>
+                    <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtBase(l.amount)}</span>
                   </button>
                 ))}
                 <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2">
                   <span>Total Expenses</span>
-                  <span className="font-mono tabular-nums">{fmtMoney(finData.total_expenses)}</span>
+                  <span className="font-mono tabular-nums">{fmtBase(finData.total_expenses)}</span>
                 </div>
                 <div className="flex justify-between text-base font-bold text-blue-600 dark:text-[#60A5FA] pt-3 border-t border-slate-200 dark:border-[#2D9CDB]">
                   <span>Net Income</span>
-                  <span className="font-mono tabular-nums">{fmtMoney(finData.net_income)}</span>
+                  <span className="font-mono tabular-nums">{fmtBase(finData.net_income)}</span>
                 </div>
               </div>
             </div>
@@ -1916,7 +1142,7 @@ export function AccountingView({
                   key: k,
                   label: lbl,
                   align: k === 'metric' ? 'left' : 'right',
-                  render: (r: any) => (k === 'metric' ? r[k] : r[k] !== undefined ? fmtMoney(r[k]) : ''),
+                  render: (r: any) => (k === 'metric' ? r[k] : r[k] !== undefined ? fmtBase(r[k]) : ''),
                   csvValue: (r: any) => (k === 'metric' ? r[k] : r[k] !== undefined ? (r[k] / 100).toFixed(2) : ''),
                 }))}
               />
@@ -1929,7 +1155,7 @@ export function AccountingView({
                 <div className="flex items-center gap-2">
                   {finData.balanced ? <CheckCircle className="w-4 h-4 text-emerald-500" /> : <AlertCircle className="w-4 h-4 text-rose-500" />}
                   <span>
-                    Assets: {fmtMoney(finData.total_assets)} | Liabilities + Equity: {fmtMoney(finData.total_liabilities_and_equity)} (
+                    Assets: {fmtBase(finData.total_assets)} | Liabilities + Equity: {fmtBase(finData.total_liabilities_and_equity)} (
                     {finData.balanced ? 'BALANCED' : 'OUT OF BALANCE'})
                   </span>
                 </div>
@@ -1946,12 +1172,12 @@ export function AccountingView({
                       className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
                     >
                       <span className="text-slate-800 dark:text-[#E6EEF8]">{a.code} - {a.name}</span>
-                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(a.debit - a.credit)}</span>
+                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtBase(a.debit - a.credit)}</span>
                     </button>
                   ))}
                   <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2">
                     <span>Total Assets</span>
-                    <span className="font-mono tabular-nums">{fmtMoney(finData.total_assets)}</span>
+                    <span className="font-mono tabular-nums">{fmtBase(finData.total_assets)}</span>
                   </div>
                 </div>
                 <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-2">
@@ -1964,7 +1190,7 @@ export function AccountingView({
                       className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
                     >
                       <span className="text-slate-800 dark:text-[#E6EEF8]">{a.code} - {a.name}</span>
-                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(a.credit - a.debit)}</span>
+                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtBase(a.credit - a.debit)}</span>
                     </button>
                   ))}
                   {(finData.equity || []).map((a: any) => (
@@ -1975,16 +1201,16 @@ export function AccountingView({
                       className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
                     >
                       <span className="text-slate-800 dark:text-[#E6EEF8]">{a.code} - {a.name}</span>
-                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(a.credit - a.debit)}</span>
+                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtBase(a.credit - a.debit)}</span>
                     </button>
                   ))}
                   <div className="flex justify-between text-sm py-1.5 border-b border-slate-100 dark:border-[#172C47] text-emerald-600 dark:text-[#4ADE80]">
                     <span>Current Unclosed Net Income</span>
-                    <span className="font-mono tabular-nums">{fmtMoney(finData.profit_loss_current)}</span>
+                    <span className="font-mono tabular-nums">{fmtBase(finData.profit_loss_current)}</span>
                   </div>
                   <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2">
                     <span>Total Liabilities &amp; Equity</span>
-                    <span className="font-mono tabular-nums">{fmtMoney(finData.total_liabilities_and_equity)}</span>
+                    <span className="font-mono tabular-nums">{fmtBase(finData.total_liabilities_and_equity)}</span>
                   </div>
                 </div>
               </div>
@@ -2013,8 +1239,8 @@ export function AccountingView({
                 },
                 { key: 'name', label: 'Account Name' },
                 { key: 'type', label: 'Type' },
-                { key: 'debit', label: 'Debit', align: 'right', render: (r) => fmtMoney(r.debit), csvValue: (r) => (r.debit / 100).toFixed(2) },
-                { key: 'credit', label: 'Credit', align: 'right', render: (r) => fmtMoney(r.credit), csvValue: (r) => (r.credit / 100).toFixed(2) },
+                { key: 'debit', label: 'Debit', align: 'right', render: (r) => fmtBase(r.debit), csvValue: (r) => (r.debit / 100).toFixed(2) },
+                { key: 'credit', label: 'Credit', align: 'right', render: (r) => fmtBase(r.credit), csvValue: (r) => (r.credit / 100).toFixed(2) },
               ]}
               renderActions={(r) => (
                 <button
@@ -2027,8 +1253,8 @@ export function AccountingView({
               )}
               totalsRow={{
                 code: 'TOTAL',
-                debit: fmtMoney(finData.total_debit),
-                credit: fmtMoney(finData.total_credit),
+                debit: fmtBase(finData.total_debit),
+                credit: fmtBase(finData.total_credit),
               }}
             />
           )}
@@ -2038,15 +1264,15 @@ export function AccountingView({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#09131F] border border-slate-200 dark:border-[#1E3552]">
                   <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">Opening Cash</div>
-                  <div className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(finData.opening_cash)}</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">{fmtBase(finData.opening_cash)}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#09131F] border border-slate-200 dark:border-[#1E3552]">
                   <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">Net Change in Cash</div>
-                  <div className="text-lg font-bold font-mono tabular-nums text-blue-600 dark:text-[#60A5FA]">{fmtMoney(finData.net_change_in_cash)}</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-blue-600 dark:text-[#60A5FA]">{fmtBase(finData.net_change_in_cash)}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#09131F] border border-slate-200 dark:border-[#1E3552]">
                   <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">Closing Cash</div>
-                  <div className="text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-[#4ADE80]">{fmtMoney(finData.closing_cash)}</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-[#4ADE80]">{fmtBase(finData.closing_cash)}</div>
                 </div>
               </div>
               <div className="grid grid-cols-1 gap-4">
@@ -2055,7 +1281,7 @@ export function AccountingView({
                   {(finData.inflows || []).map((l: any) => (
                     <div key={l.description} className="flex justify-between text-sm py-1.5 border-b border-slate-100 dark:border-[#172C47]">
                       <span>{l.description}</span>
-                      <span className="font-mono tabular-nums">{fmtMoney(l.amount)}</span>
+                      <span className="font-mono tabular-nums">{fmtBase(l.amount)}</span>
                     </div>
                   ))}
                 </div>
@@ -2064,7 +1290,7 @@ export function AccountingView({
                   {(finData.outflows || []).map((l: any) => (
                     <div key={l.description} className="flex justify-between text-sm py-1.5 border-b border-slate-100 dark:border-[#172C47]">
                       <span>{l.description}</span>
-                      <span className="font-mono tabular-nums">{fmtMoney(l.amount)}</span>
+                      <span className="font-mono tabular-nums">{fmtBase(l.amount)}</span>
                     </div>
                   ))}
                 </div>
@@ -2192,7 +1418,7 @@ export function AccountingView({
               { key: 'lines', label: 'Lines', render: (entry) => entry.lines?.length || 0 },
               { key: 'locations', label: 'Locations', render: (entry) => [...new Set((entry.lines || []).map((line: any) => line.location).filter(Boolean))].join(', ') || '—' },
               { key: 'cost_centers', label: 'Cost Centers', render: (entry) => [...new Set((entry.lines || []).map((line: any) => line.cost_center).filter(Boolean))].join(', ') || '—' },
-              { key: 'debit_total', label: 'Total', align: 'right', render: (entry) => fmtMoney((entry.lines || []).reduce((sum: number, line: any) => sum + line.debit, 0)) },
+              { key: 'debit_total', label: 'Total', align: 'right', render: (entry) => fmtBase((entry.lines || []).reduce((sum: number, line: any) => sum + line.debit, 0)) },
               { key: 'status', label: 'Ledger Status', render: (entry) => entry.reversal_of_id ? `Reversal of JE-${entry.reversal_of_id}` : entry.already_reversed ? 'Reversed' : 'Posted' },
             ]}
             actionsHeader="Correction"
@@ -2211,6 +1437,20 @@ export function AccountingView({
             ) : null}
           />
         </div>
+      )}
+
+      {/* ACCOUNTING SETTINGS */}
+      {tab === 'settings' && (
+        <AccountingSettingsPanel
+          isAdmin={isAdmin}
+          canEdit={canEdit}
+          canDelete={canDelete}
+          settings={acctSettings}
+          exchangeRates={exchangeRates}
+          accountingPeriods={accountingPeriods}
+          onRefresh={loadBase}
+          onToast={onToast}
+        />
       )}
 
       <Modal
@@ -2467,25 +1707,25 @@ export function AccountingView({
                 <div>
                   <span className="text-slate-500 dark:text-[#8DA6C4]">Opening: </span>
                   <span className="font-mono font-bold text-slate-900 dark:text-white">
-                    {fmtMoney(ledgerData.opening_balance)}
+                    {fmtBase(ledgerData.opening_balance)}
                   </span>
                 </div>
                 <div>
                   <span className="text-slate-500 dark:text-[#8DA6C4]">Total Dr: </span>
                   <span className="font-mono font-bold text-slate-900 dark:text-white">
-                    {fmtMoney(ledgerData.total_debit)}
+                    {fmtBase(ledgerData.total_debit)}
                   </span>
                 </div>
                 <div>
                   <span className="text-slate-500 dark:text-[#8DA6C4]">Total Cr: </span>
                   <span className="font-mono font-bold text-slate-900 dark:text-white">
-                    {fmtMoney(ledgerData.total_credit)}
+                    {fmtBase(ledgerData.total_credit)}
                   </span>
                 </div>
                 <div>
                   <span className="text-slate-500 dark:text-[#8DA6C4]">Closing: </span>
                   <span className="font-mono font-bold text-blue-600 dark:text-[#60A5FA]">
-                    {fmtMoney(ledgerData.closing_balance)}
+                    {fmtBase(ledgerData.closing_balance)}
                   </span>
                 </div>
               </div>
@@ -2505,13 +1745,13 @@ export function AccountingView({
               { key: 'description', label: 'Description', render: (r) => r.memo ? `${r.description} (${r.memo})` : r.description },
               { key: 'location', label: 'Location' },
               { key: 'cost_center', label: 'Cost Center' },
-              { key: 'debit', label: 'Debit', align: 'right', render: (r) => (r.debit ? fmtMoney(r.debit) : '-'), csvValue: (r) => (r.debit / 100).toFixed(2) },
-              { key: 'credit', label: 'Credit', align: 'right', render: (r) => (r.credit ? fmtMoney(r.credit) : '-'), csvValue: (r) => (r.credit / 100).toFixed(2) },
+              { key: 'debit', label: 'Debit', align: 'right', render: (r) => (r.debit ? fmtBase(r.debit) : '-'), csvValue: (r) => (r.debit / 100).toFixed(2) },
+              { key: 'credit', label: 'Credit', align: 'right', render: (r) => (r.credit ? fmtBase(r.credit) : '-'), csvValue: (r) => (r.credit / 100).toFixed(2) },
               {
                 key: 'running_balance',
                 label: 'Running Bal',
                 align: 'right',
-                render: (r) => <span className="font-semibold">{fmtMoney(r.running_balance)}</span>,
+                render: (r) => <span className="font-semibold">{fmtBase(r.running_balance)}</span>,
                 csvValue: (r) => (r.running_balance / 100).toFixed(2),
               },
             ]}

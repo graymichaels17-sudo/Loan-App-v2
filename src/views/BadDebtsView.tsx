@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, DollarSign } from 'lucide-react';
-import { apiFetch, canPerm, fmtMoney, PermissionMatrix, todayStr, User } from '../lib/api';
+import { apiFetch, canPerm, fmtMoney, getActiveCurrency, PermissionMatrix, todayStr, User } from '../lib/api';
 import {
   DataTable,
   inputCls,
@@ -268,7 +268,7 @@ export function BadDebtsView({
       >
         <form onSubmit={handleRecovery} className="space-y-3">
           <div>
-            <label className={labelCls}>Amount ($) *</label>
+            <label className={labelCls}>Amount ({getActiveCurrency().code}) *</label>
             <MoneyInput value={recAmount} onChange={setRecAmount} />
           </div>
           <div>

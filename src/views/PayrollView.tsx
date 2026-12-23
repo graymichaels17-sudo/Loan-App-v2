@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Play, Send, DollarSign, FileDown, Printer, Trash2, Edit2, FileText } from 'lucide-react';
-import { apiFetch, centsToInput, fmtMoney, todayStr } from '../lib/api';
+import { apiFetch, centsToInput, fmtMoney, getActiveCurrency, todayStr } from '../lib/api';
 import { printWithTitle } from '../lib/api';
 import { exportToPdf } from '../lib/pdfExport';
 import {
@@ -1074,7 +1074,7 @@ export function PayrollView({
         <form onSubmit={saveEmployee} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div><label className={labelCls}>First Name *</label><input required value={empForm.first_name} onChange={(e) => setEmpForm({ ...empForm, first_name: e.target.value })} className={inputCls} /></div>
           <div><label className={labelCls}>Last Name *</label><input required value={empForm.last_name} onChange={(e) => setEmpForm({ ...empForm, last_name: e.target.value })} className={inputCls} /></div>
-          <div><label className={labelCls}>Basic Monthly Salary ($) *</label><MoneyInput value={empForm.basic_salary} onChange={(v) => setEmpForm({ ...empForm, basic_salary: v })} /></div>
+          <div><label className={labelCls}>Basic Monthly Salary ({getActiveCurrency().code}) *</label><MoneyInput value={empForm.basic_salary} onChange={(v) => setEmpForm({ ...empForm, basic_salary: v })} /></div>
           <div><label className={labelCls}>Hire Date</label><input type="date" value={empForm.hire_date} onChange={(e) => setEmpForm({ ...empForm, hire_date: e.target.value })} className={inputCls} /></div>
           <div><label className={labelCls}>Department</label><input value={empForm.department} onChange={(e) => setEmpForm({ ...empForm, department: e.target.value })} className={inputCls} /></div>
           <div><label className={labelCls}>Job Title</label><input value={empForm.job_title} onChange={(e) => setEmpForm({ ...empForm, job_title: e.target.value })} className={inputCls} /></div>
@@ -1161,7 +1161,7 @@ export function PayrollView({
               <option value="2170">2170 - ZIMDEF Payable</option>
             </select>
           </div>
-          <div><label className={labelCls}>Amount ($)</label><MoneyInput value={remitAmt} onChange={setRemitAmt} /></div>
+          <div><label className={labelCls}>Amount ({getActiveCurrency().code})</label><MoneyInput value={remitAmt} onChange={setRemitAmt} /></div>
           <div><label className={labelCls}>Remittance Date</label><input type="date" value={remitDate} onChange={(e) => setRemitDate(e.target.value)} className={inputCls} /></div>
           <div><label className={labelCls}>Reference</label><input value={remitRef} onChange={(e) => setRemitRef(e.target.value)} className={inputCls} /></div>
           <div className="flex justify-end gap-2 pt-2">

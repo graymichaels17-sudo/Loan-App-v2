@@ -27,12 +27,28 @@ function cellText(html: string): string {
     .trim();
 }
 
+function normalizeCurrencyAlias(raw: string): string {
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'ZIG' || upper === 'ZWG' || upper === 'ZIMBABWE GOLD') return 'ZWG';
+  return upper;
+}
+
 function parseRbzTable(
   html: string,
   rateDate: string,
   baseCurrency: string,
   transactionCurrency: string
 ): number | null {
+  const baseAliases = baseCurrency === 'ZWG' ? ['ZWG', 'ZIG'] : [baseCurrency];
+  const txnAliases = transactionCurrency === 'ZWG' ? ['ZWG', 'ZIG'] : [transactionCurrency];
+  const matchesAlias = (text: string, aliases: string[]) =>
+    aliases.some((alias) => new RegExp(`\\b${alias}\\b`, 'i').test(text));
+
+  // Try to detect a page-level effective date when RBZ publishes a single-day table without a Date column
+  const pageText = cellText(html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' '));
+  const pageDateMatch = pageText.match(/\b(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/);
+  const pageDate = pageDateMatch ? parseIsoDate(pageDateMatch[1]) : null;
+
   const tables = html.match(/<table\b[\s\S]*?<\/table>/gi) || [];
   for (const table of tables) {
     const rows = table.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
@@ -42,42 +58,105 @@ function parseRbzTable(
     );
     const header = values[0].map((value) => value.toLowerCase());
     const dateColumn = header.findIndex((value) => value.includes('date'));
-    const currencyColumn = header.findIndex((value) => value.includes('currency') || value.includes('pair'));
-    const rateColumn = header.findIndex((value) => value.includes('rate'));
-    if (dateColumn < 0 || currencyColumn < 0 || rateColumn < 0) continue;
+    const currencyColumn = header.findIndex((value) =>
+      value.includes('currency') || value.includes('pair') || value.includes('code')
+    );
+    const rateColumn = header.findIndex((value) =>
+      value.includes('mid') || value.includes('average') || value.includes('rate')
+    );
+    if (currencyColumn < 0 || rateColumn < 0) continue;
 
     const orientation = header[rateColumn].match(/\b([A-Z]{3})\s*(?:\/|per)\s*([A-Z]{3})\b/i);
-    if (!orientation) continue;
-    const numerator = orientation[1].toUpperCase();
-    const denominator = orientation[2].toUpperCase();
-    let multiplier = 1;
-    if (numerator === transactionCurrency && denominator === baseCurrency) {
-      multiplier = 1;
-    } else if (numerator === baseCurrency && denominator === transactionCurrency) {
-      multiplier = -1;
-    } else {
-      continue;
+    let headerDirection: 'direct' | 'inverse' | null = null;
+    if (orientation) {
+      const numerator = normalizeCurrencyAlias(orientation[1]);
+      const denominator = normalizeCurrencyAlias(orientation[2]);
+      if (numerator === transactionCurrency && denominator === baseCurrency) {
+        headerDirection = 'direct';
+      } else if (numerator === baseCurrency && denominator === transactionCurrency) {
+        headerDirection = 'inverse';
+      } else {
+        continue;
+      }
     }
 
     for (const cells of values.slice(1)) {
-      const rowDate = parseIsoDate(cells[dateColumn] || '');
-      const pair = (cells[currencyColumn] || '').toUpperCase();
-      const numericRate = Number(String(cells[rateColumn] || '').replace(/,/g, ''));
-      if (rowDate !== rateDate || !Number.isFinite(numericRate) || numericRate <= 0) continue;
-      if (!pair.includes(baseCurrency) || !pair.includes(transactionCurrency)) continue;
-      const rate = multiplier === -1 ? 1 / numericRate : numericRate;
-      if (Number.isFinite(rate) && rate > 0) return rate;
+      const rowDate = dateColumn >= 0 ? parseIsoDate(cells[dateColumn] || '') : pageDate;
+      if (rowDate !== rateDate) continue;
+      const pairRaw = (cells[currencyColumn] || '').toUpperCase();
+      const numericRate = Number(String(cells[rateColumn] || '').replace(/[^\d.,-]/g, '').replace(/,/g, ''));
+      if (!Number.isFinite(numericRate) || numericRate <= 0) continue;
+      if (!matchesAlias(pairRaw, baseAliases) || !matchesAlias(pairRaw, txnAliases)) continue;
+
+      let invert = headerDirection === 'inverse';
+      if (!headerDirection) {
+        const pairSlash = pairRaw.match(/\b([A-Z]{3})\s*(?:\/|PER)\s*([A-Z]{3})\b/i);
+        if (pairSlash) {
+          const left = normalizeCurrencyAlias(pairSlash[1]);
+          const right = normalizeCurrencyAlias(pairSlash[2]);
+          if (left === baseCurrency && right === transactionCurrency) invert = true;
+        }
+      }
+      const rate = invert ? 1 / numericRate : numericRate;
+      if (Number.isFinite(rate) && rate > 0) return Number(rate.toFixed(8));
     }
   }
   return null;
 }
 
-export function listExchangeRates(): ExchangeRate[] {
-  return store.exchange_rates.slice().sort((a, b) =>
-    b.rate_date.localeCompare(a.rate_date) ||
-    a.transaction_currency.localeCompare(b.transaction_currency) ||
-    b.id - a.id
+export function listExchangeRates(filters?: {
+  rate_date?: string;
+  base_currency?: string;
+  transaction_currency?: string;
+}): ExchangeRate[] {
+  return store.exchange_rates
+    .filter((item) => {
+      if (filters?.rate_date && item.rate_date !== filters.rate_date) return false;
+      if (filters?.base_currency && item.base_currency !== filters.base_currency.toUpperCase()) return false;
+      if (filters?.transaction_currency && item.transaction_currency !== filters.transaction_currency.toUpperCase()) return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) =>
+      b.rate_date.localeCompare(a.rate_date) ||
+      a.transaction_currency.localeCompare(b.transaction_currency) ||
+      b.id - a.id
+    );
+}
+
+export function getStoredRate(
+  rateDate: string,
+  baseCurrency: string,
+  transactionCurrency: string
+): ExchangeRate | null {
+  const normalizedBase = String(baseCurrency || '').trim().toUpperCase();
+  const normalizedTxn = String(transactionCurrency || '').trim().toUpperCase();
+  return store.exchange_rates
+    .filter((item) =>
+      item.rate_date === rateDate &&
+      item.base_currency === normalizedBase &&
+      item.transaction_currency === normalizedTxn
+    )
+    .sort((a, b) => b.id - a.id)[0] || null;
+}
+
+export function getNearestStoredRate(
+  rateDate: string,
+  baseCurrency: string,
+  transactionCurrency: string
+): ExchangeRate | null {
+  const normalizedBase = String(baseCurrency || '').trim().toUpperCase();
+  const normalizedTxn = String(transactionCurrency || '').trim().toUpperCase();
+  const matching = store.exchange_rates.filter((item) =>
+    item.base_currency === normalizedBase &&
+    item.transaction_currency === normalizedTxn
   );
+  if (matching.length === 0) return null;
+  const prior = matching
+    .filter((item) => item.rate_date <= rateDate)
+    .sort((a, b) => b.rate_date.localeCompare(a.rate_date) || b.id - a.id);
+  if (prior.length > 0) return prior[0];
+  return matching.sort((a, b) => a.rate_date.localeCompare(b.rate_date) || b.id - a.id)[0];
 }
 
 export function saveRbzRate(input: {
@@ -127,6 +206,46 @@ export function saveRbzRate(input: {
   return record;
 }
 
+export function deleteExchangeRate(id: number): ExchangeRate {
+  const index = store.exchange_rates.findIndex((item) => item.id === id);
+  if (index < 0) throw new Error('Exchange rate record not found.');
+  const target = store.exchange_rates[index];
+  const usedInPostedJournal = store.journal_entries.some((entry) =>
+    entry.entry_date === target.rate_date &&
+    entry.base_currency === target.base_currency &&
+    entry.transaction_currency === target.transaction_currency &&
+    Number(entry.exchange_rate) === Number(target.rate)
+  );
+  if (usedInPostedJournal) {
+    throw new Error('Cannot delete a rate already referenced by posted journal entries.');
+  }
+  store.exchange_rates.splice(index, 1);
+  return target;
+}
+
+export type RbzLookupResult =
+  | {
+      found: true;
+      rate: number;
+      source: string;
+      cached: boolean;
+      blocked?: false;
+      source_url: string | null;
+      id?: number;
+      rate_date?: string;
+      base_currency?: string;
+      transaction_currency?: string;
+      recorded_at?: string;
+    }
+  | {
+      found: false;
+      blocked: boolean;
+      message: string;
+      source_url: string;
+      nearest_rate: ExchangeRate | null;
+      cached: false;
+    };
+
 export async function lookupRbzRate(rateDate: string, baseCurrency: string, transactionCurrency: string) {
   const normalizedDate = parseIsoDate(rateDate);
   const normalizedBase = String(baseCurrency || '').trim().toUpperCase();
@@ -141,34 +260,70 @@ export async function lookupRbzRate(rateDate: string, baseCurrency: string, tran
   baseCurrency = normalizedBase;
   transactionCurrency = normalizedTransaction;
   if (baseCurrency === transactionCurrency) {
-    return { rate: 1, source: 'Base currency', cached: true, source_url: null };
+    return {
+      found: true as const,
+      rate: 1,
+      source: 'Base currency',
+      cached: true,
+      source_url: null,
+      rate_date: rateDate,
+      base_currency: baseCurrency,
+      transaction_currency: transactionCurrency,
+    };
   }
-  const cached = store.exchange_rates
-    .filter((item) =>
-      item.rate_date === rateDate &&
-      item.base_currency === baseCurrency &&
-      item.transaction_currency === transactionCurrency
-    )
-    .sort((a, b) => b.id - a.id)[0];
-  if (cached) return { ...cached, cached: true };
+  const cached = getStoredRate(rateDate, baseCurrency, transactionCurrency);
+  if (cached) return { ...cached, found: true as const, cached: true };
 
   let response: Response;
   try {
     response = await fetch(RBZ_EXCHANGE_RATE_URL, {
-      headers: { Accept: 'text/html' },
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': 'MicrofinanceManager/1.0 (ExchangeRateSync)',
+      },
       signal: AbortSignal.timeout(8000),
     });
   } catch (error) {
-    throw new Error(`RBZ rate lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+    const err = new Error(`RBZ rate lookup failed: ${error instanceof Error ? error.message : String(error)}`) as Error & {
+      blocked?: boolean;
+      nearest_rate?: ExchangeRate | null;
+    };
+    err.blocked = false;
+    err.nearest_rate = getNearestStoredRate(rateDate, baseCurrency, transactionCurrency);
+    throw err;
   }
-  if (!response.ok) throw new Error(`RBZ rate lookup returned HTTP ${response.status}.`);
+  if (!response.ok) {
+    const err = new Error(`RBZ rate lookup returned HTTP ${response.status}.`) as Error & {
+      blocked?: boolean;
+      nearest_rate?: ExchangeRate | null;
+    };
+    err.blocked = false;
+    err.nearest_rate = getNearestStoredRate(rateDate, baseCurrency, transactionCurrency);
+    throw err;
+  }
   const html = await response.text();
-  if (/captcha|radware|validate\.perfdrive/i.test(html)) {
-    throw new Error('RBZ rate lookup is blocked by the portal security challenge. Enter the published RBZ rate manually and retain the portal link.');
+  if (/captcha|radware|validate\.perfdrive|stormcaster|__uzdbm_|<center>rdwr<\/center>/i.test(html)) {
+    const err = new Error(
+      'RBZ portal requires browser verification (automated fetch is blocked). Open the RBZ portal, verify the official rate for this date, and record it once into Treasury — it will automatically apply to matching journal lines.'
+    ) as Error & {
+      blocked?: boolean;
+      nearest_rate?: ExchangeRate | null;
+    };
+    err.blocked = true;
+    err.nearest_rate = getNearestStoredRate(rateDate, baseCurrency, transactionCurrency);
+    throw err;
   }
   const rate = parseRbzTable(html, rateDate, baseCurrency, transactionCurrency);
   if (rate === null) {
-    throw new Error('RBZ returned no machine-readable rate for that date and currency pair. Enter the rate manually; the rate direction must be base-currency units per one transaction-currency unit.');
+    const err = new Error(
+      `RBZ returned no machine-readable rate for ${baseCurrency}/${transactionCurrency} on ${rateDate}. Open the RBZ portal and record the published rate into Treasury (quote direction: ${baseCurrency} per 1 ${transactionCurrency}).`
+    ) as Error & {
+      blocked?: boolean;
+      nearest_rate?: ExchangeRate | null;
+    };
+    err.blocked = false;
+    err.nearest_rate = getNearestStoredRate(rateDate, baseCurrency, transactionCurrency);
+    throw err;
   }
   const record = saveRbzRate({
     rate_date: rateDate,
@@ -178,5 +333,5 @@ export async function lookupRbzRate(rateDate: string, baseCurrency: string, tran
     source: 'RBZ',
     recorded_by: null,
   });
-  return { ...record, cached: false };
+  return { ...record, found: true as const, cached: false };
 }

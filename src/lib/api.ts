@@ -24,6 +24,17 @@ export interface NavIntent {
 // Memory-only bearer token (persistent browser sessions rely on HttpOnly cookie)
 let memoryToken: string | null = null;
 let onUnauthorizedHandler: ((message?: string) => void) | null = null;
+let activeCurrencyCode = 'USD';
+let activeCurrencySymbol = '$';
+
+export function setActiveCurrency(code?: string | null, symbol?: string | null) {
+  if (code && code.trim()) activeCurrencyCode = code.trim().toUpperCase();
+  if (symbol !== undefined && symbol !== null && symbol.trim()) activeCurrencySymbol = symbol;
+}
+
+export function getActiveCurrency(): { code: string; symbol: string } {
+  return { code: activeCurrencyCode, symbol: activeCurrencySymbol };
+}
 
 export function setUnauthorizedHandler(fn: ((message?: string) => void) | null) {
   onUnauthorizedHandler = fn;
@@ -74,13 +85,14 @@ export async function apiFetch<T = any>(
   return data as T;
 }
 
-export function fmtMoney(cents: number | null | undefined, symbol = '$'): string {
+export function fmtMoney(cents: number | null | undefined, symbol?: string): string {
+  const resolved = symbol !== undefined ? symbol : activeCurrencySymbol;
   const val = Number(cents || 0) / 100;
   const abs = Math.abs(val).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-  return val < 0 ? `-${symbol}${abs}` : `${symbol}${abs}`;
+  return val < 0 ? `-${resolved}${abs}` : `${resolved}${abs}`;
 }
 
 export function centsToInput(cents: number | null | undefined): string {

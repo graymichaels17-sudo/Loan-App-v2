@@ -6,6 +6,7 @@ import {
   centsToInput,
   downloadCsv,
   fmtMoney,
+  getActiveCurrency,
   NavIntent,
   parseCsvText,
   PermissionMatrix,
@@ -919,7 +920,7 @@ export function ClientsView({
             />
           </div>
           <div>
-            <label className={labelCls}>Average Monthly Income ($)</label>
+            <label className={labelCls}>Average Monthly Income ({getActiveCurrency().code})</label>
             <MoneyInput
               value={form.average_income}
               onChange={(v) => setForm({ ...form, average_income: v })}

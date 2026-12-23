@@ -257,6 +257,59 @@ export function getBaseCurrencyCode(): string {
   return /^[A-Z]{3}$/.test(code) ? code : 'USD';
 }
 
+export function getAccountingSettings() {
+  const baseCurrency = getBaseCurrencyCode();
+  const journalCount = store.journal_entries.length;
+  const fxDisplayMode = store.company_details.fx_rate_display_mode === 'inverse' ? 'inverse' : 'direct';
+  return {
+    base_currency_code: baseCurrency,
+    currency_symbol: store.company_details.currency_symbol || '$',
+    fx_rate_display_mode: fxDisplayMode as 'direct' | 'inverse',
+    require_treasury_rate: store.company_details.require_treasury_rate !== 'false',
+    journal_count: journalCount,
+    currency_locked: journalCount > 0,
+    exchange_rate_count: store.exchange_rates.length,
+    open_period_count: store.accounting_periods.filter((p) => p.status === 'Open').length,
+    closed_period_count: store.accounting_periods.filter((p) => p.status === 'Closed').length,
+  };
+}
+
+export function updateAccountingSettings(input: {
+  base_currency_code?: string;
+  currency_symbol?: string;
+  fx_rate_display_mode?: 'direct' | 'inverse';
+  require_treasury_rate?: boolean;
+}) {
+  const previousBase = getBaseCurrencyCode();
+  let nextBase = previousBase;
+  if (input.base_currency_code !== undefined) {
+    const candidate = String(input.base_currency_code || '').trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(candidate)) {
+      throw new Error('Reporting currency must be a three-letter ISO code.');
+    }
+    if (candidate !== previousBase && store.journal_entries.length > 0) {
+      throw new Error('Reporting currency cannot be changed after GL journals exist; historical balances would no longer be comparable.');
+    }
+    nextBase = candidate;
+  }
+  store.company_details.base_currency_code = nextBase;
+  if (input.currency_symbol !== undefined) {
+    const sym = String(input.currency_symbol || '').trim();
+    if (sym.length > 8) throw new Error('Currency symbol must be 8 characters or fewer.');
+    store.company_details.currency_symbol = sym || nextBase;
+  }
+  if (input.fx_rate_display_mode !== undefined) {
+    store.company_details.fx_rate_display_mode = input.fx_rate_display_mode === 'inverse' ? 'inverse' : 'direct';
+  }
+  if (input.require_treasury_rate !== undefined) {
+    store.company_details.require_treasury_rate = input.require_treasury_rate ? 'true' : 'false';
+  }
+  return {
+    previous_base_currency: previousBase,
+    settings: getAccountingSettings(),
+  };
+}
+
 function isValidIsoDate(value: string): boolean {
   const timestamp = Date.parse(`${value}T00:00:00Z`);
   return /^\d{4}-\d{2}-\d{2}$/.test(value) &&
@@ -531,6 +584,19 @@ export function preflightJournal(input: JournalInput) {
     errors.push(`Base-currency journal is out of balance by ${fmtAmount(Math.abs(baseDebitTotal - baseCreditTotal))}.`);
   }
   const warnings: string[] = [];
+  if (transactionCurrency !== baseCurrency && Number.isFinite(exchangeRate) && exchangeRate > 0) {
+    const matchesTreasury = store.exchange_rates.some((rate) =>
+      rate.rate_date === entryDate &&
+      rate.base_currency === baseCurrency &&
+      rate.transaction_currency === transactionCurrency &&
+      Math.abs(Number(rate.rate) - exchangeRate) <= 1e-8
+    );
+    if (!matchesTreasury) {
+      warnings.push(
+        `No matching ${baseCurrency}/${transactionCurrency} daily rate for ${entryDate} is stored in Treasury. Record the verified RBZ rate in Treasury so it is archived for audit and revaluation.`
+      );
+    }
+  }
   if (reference && store.journal_entries.some((entry) =>
     entry.entry_date === entryDate &&
     String(entry.reference || '').trim().toLowerCase() === reference.toLowerCase() &&

@@ -1,5 +1,5 @@
 import React from 'react';
-import { fmtMoney } from '../../lib/api';
+import { fmtMoney, getActiveCurrency } from '../../lib/api';
 
 export interface TrendPoint {
   label: string;
@@ -10,7 +10,14 @@ export interface TrendPoint {
   collected_budget: number;
 }
 
-export function TrendChart({ data }: { data: TrendPoint[] }) {
+export function TrendChart({
+  data,
+  currencySymbol,
+}: {
+  data: TrendPoint[];
+  currencySymbol?: string;
+}) {
+  const symbol = currencySymbol ?? getActiveCurrency().symbol;
   if (!data || data.length === 0) {
     return (
       <div className="h-56 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
@@ -25,7 +32,7 @@ export function TrendChart({ data }: { data: TrendPoint[] }) {
   );
   const w = 680;
   const h = 220;
-  const padL = 64;
+  const padL = 72;
   const padR = 16;
   const padT = 18;
   const padB = 32;
@@ -88,7 +95,7 @@ export function TrendChart({ data }: { data: TrendPoint[] }) {
                 fontSize="10"
                 fontFamily="IBM Plex Mono, monospace"
               >
-                {fmtMoney(val).replace(/\.00$/, '')}
+                {fmtMoney(val, symbol).replace(/\.00$/, '')}
               </text>
             </g>
           );
@@ -110,7 +117,7 @@ export function TrendChart({ data }: { data: TrendPoint[] }) {
                 className="fill-blue-600 dark:fill-blue-500"
                 rx="2"
               >
-                <title>{`${d.label} Disbursed: ${fmtMoney(d.disbursed)}`}</title>
+                <title>{`${d.label} Disbursed: ${fmtMoney(d.disbursed, symbol)}`}</title>
               </rect>
               <rect
                 x={x2}
@@ -120,7 +127,7 @@ export function TrendChart({ data }: { data: TrendPoint[] }) {
                 className="fill-emerald-600 dark:fill-emerald-500"
                 rx="2"
               >
-                <title>{`${d.label} Collected: ${fmtMoney(d.collected)}`}</title>
+                <title>{`${d.label} Collected: ${fmtMoney(d.collected, symbol)}`}</title>
               </rect>
               <text
                 x={cx}

@@ -19,6 +19,7 @@ import {
   centsToInput,
   downloadCsv,
   fmtMoney,
+  getActiveCurrency,
   NavIntent,
   parseCsvText,
   PermissionMatrix,
@@ -1048,7 +1049,7 @@ export function LoansView({
                 </select>
               </div>
               <div>
-                <label className={labelCls}>Principal ($) *</label>
+                <label className={labelCls}>Principal ({getActiveCurrency().code}) *</label>
                 <MoneyInput value={nlPrincipal} onChange={recalcFeesFromPrincipal} />
               </div>
               <div>
@@ -1140,11 +1141,11 @@ export function LoansView({
               )}
 
               <div>
-                <label className={labelCls}>Admin Fee ($)</label>
+                <label className={labelCls}>Admin Fee ({getActiveCurrency().code})</label>
                 <MoneyInput value={nlAdminFee} onChange={setNlAdminFee} />
               </div>
               <div>
-                <label className={labelCls}>Application Fee ($)</label>
+                <label className={labelCls}>Application Fee ({getActiveCurrency().code})</label>
                 <MoneyInput value={nlAppFee} onChange={setNlAppFee} />
               </div>
               <div>
@@ -1383,7 +1384,7 @@ export function LoansView({
 
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div>
-                  <label className={labelCls}>Amount ($) *</label>
+                  <label className={labelCls}>Amount ({getActiveCurrency().code}) *</label>
                   <MoneyInput value={repAmount} onChange={setRepAmount} />
                 </div>
                 <div>
@@ -2164,7 +2165,7 @@ export function LoansView({
       >
         <form onSubmit={handleSaveEditLoan} className="grid grid-cols-2 gap-3">
           <div>
-            <label className={labelCls}>Principal ($)</label>
+            <label className={labelCls}>Principal ({getActiveCurrency().code})</label>
             <MoneyInput value={elForm.principal || ''} onChange={(v) => setElForm({ ...elForm, principal: v })} />
           </div>
           <div>
@@ -2222,11 +2223,11 @@ export function LoansView({
             />
           </div>
           <div>
-            <label className={labelCls}>Admin Fee ($)</label>
+            <label className={labelCls}>Admin Fee ({getActiveCurrency().code})</label>
             <MoneyInput value={elForm.admin_fee || '0'} onChange={(v) => setElForm({ ...elForm, admin_fee: v })} />
           </div>
           <div>
-            <label className={labelCls}>Application Fee ($)</label>
+            <label className={labelCls}>Application Fee ({getActiveCurrency().code})</label>
             <MoneyInput value={elForm.application_fee || '0'} onChange={(v) => setElForm({ ...elForm, application_fee: v })} />
           </div>
           <div className="col-span-2 flex justify-end gap-2 pt-2">
@@ -2248,7 +2249,7 @@ export function LoansView({
       >
         <form onSubmit={handleDisburse} className="space-y-3">
           <div>
-            <label className={labelCls}>Disbursement Amount ($)</label>
+            <label className={labelCls}>Disbursement Amount ({getActiveCurrency().code})</label>
             <MoneyInput value={disbAmount} onChange={setDisbAmount} />
           </div>
           <div>
@@ -2287,7 +2288,7 @@ export function LoansView({
       >
         <form onSubmit={handleUpdateRepayment} className="space-y-3">
           <div>
-            <label className={labelCls}>Amount ($)</label>
+            <label className={labelCls}>Amount ({getActiveCurrency().code})</label>
             <MoneyInput value={editRepForm.amount || ''} onChange={(v) => setEditRepForm({ ...editRepForm, amount: v })} />
           </div>
           <div>
@@ -2321,7 +2322,7 @@ export function LoansView({
       <Modal open={penModalOpen} title="Charge Manual Penalty" onClose={() => setPenModalOpen(false)} widthClass="max-w-sm">
         <form onSubmit={handleChargePenalty} className="space-y-3">
           <div>
-            <label className={labelCls}>Penalty Amount ($) *</label>
+            <label className={labelCls}>Penalty Amount ({getActiveCurrency().code}) *</label>
             <MoneyInput value={penAmount} onChange={setPenAmount} />
           </div>
           <div>
@@ -2338,7 +2339,7 @@ export function LoansView({
       <Modal open={Boolean(editPenInst)} title={`Edit Penalty — Installment #${editPenInst?.installment_no}`} onClose={() => setEditPenInst(null)} widthClass="max-w-sm">
         <form onSubmit={handleEditPenalty} className="space-y-3">
           <div>
-            <label className={labelCls}>New Penalty Amount ($)</label>
+            <label className={labelCls}>New Penalty Amount ({getActiveCurrency().code})</label>
             <MoneyInput value={editPenAmt} onChange={setEditPenAmt} />
           </div>
           <div className="flex justify-end gap-2 pt-2">

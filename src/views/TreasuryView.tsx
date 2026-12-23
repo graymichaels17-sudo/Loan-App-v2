@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Vault, ArrowLeftRight, CheckCheck, Plus, Landmark, DollarSign, RefreshCw } from 'lucide-react';
+import { Vault, ArrowLeftRight, CheckCheck, Plus, Landmark, DollarSign, RefreshCw, ExternalLink, Trash2 } from 'lucide-react';
 import { apiFetch, canPerm, fmtMoney, PermissionMatrix, todayStr, User } from '../lib/api';
 import { SUPPORTED_CURRENCIES } from '../lib/currencies';
+
+const RBZ_PORTAL_URL = 'https://www.rbz.co.zw/index.php/research/markets/exchange-rates';
 import {
   DataTable,
   Modal,
@@ -23,6 +25,7 @@ export function TreasuryView({
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
 }) {
   const canEdit = canPerm(perms, user.role, 'Treasury', 'edit');
+  const canDelete = canPerm(perms, user.role, 'Treasury', 'delete');
   const canManagePaymentLinks = canPerm(perms, user.role, 'Loans', 'edit');
 
   const [tab, setTab] = useState('accounts');
@@ -36,6 +39,7 @@ export function TreasuryView({
   const [rateDate, setRateDate] = useState(todayStr());
   const [rateCurrency, setRateCurrency] = useState('ZAR');
   const [rateValue, setRateValue] = useState('');
+  const [rateQuoteMode, setRateQuoteMode] = useState<'direct' | 'inverse'>('direct');
   const [rateStatus, setRateStatus] = useState('');
   const [rateBusy, setRateBusy] = useState(false);
   const [paymentLinks, setPaymentLinks] = useState<any[]>([]);
@@ -143,23 +147,44 @@ export function TreasuryView({
 
   const recordManualRate = async (event: React.FormEvent) => {
     event.preventDefault();
+    const numeric = Number(rateValue);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      onToast('error', 'Enter a valid positive exchange rate.');
+      return;
+    }
+    const storedDirectRate = rateQuoteMode === 'inverse' ? 1 / numeric : numeric;
     setRateBusy(true);
     try {
       const rate = await apiFetch<any>('/api/treasury/exchange-rates', {
         method: 'POST',
-        json: { rate_date: rateDate, transaction_currency: rateCurrency, rate: Number(rateValue) },
+        json: {
+          rate_date: rateDate,
+          transaction_currency: rateCurrency,
+          rate: Number(storedDirectRate.toFixed(8)),
+          source: 'RBZ manual',
+        },
       });
-      setRateValue(String(rate.rate));
-      setRateStatus(`Recorded published rate: ${rate.rate} ${baseCurrency} per 1 ${rateCurrency}.`);
+      setRateValue(rateQuoteMode === 'inverse' ? String(Number((1 / rate.rate).toFixed(6))) : String(rate.rate));
+      setRateStatus(`Recorded verified rate: ${rate.rate} ${baseCurrency} per 1 ${rateCurrency} (1 ${baseCurrency} = ${(1 / rate.rate).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${rateCurrency}).`);
       const result = await apiFetch<{ rates: any[] }>('/api/treasury/exchange-rates');
       setExchangeRates(result.rates || []);
-      onToast('success', 'Exchange rate saved for Treasury and journal posting.');
+      onToast('success', 'Exchange rate saved for Treasury and GL journal posting.');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to record the exchange rate.';
       setRateStatus(message);
       onToast('error', message);
     } finally {
       setRateBusy(false);
+    }
+  };
+
+  const handleDeleteRate = async (rate: any) => {
+    try {
+      await apiFetch(`/api/treasury/exchange-rates/${rate.id}`, { method: 'DELETE' });
+      setExchangeRates((current) => current.filter((item) => item.id !== rate.id));
+      onToast('success', `Deleted rate for ${rate.transaction_currency} on ${rate.rate_date}.`);
+    } catch (error) {
+      onToast('error', error instanceof Error ? error.message : 'Unable to delete exchange rate.');
     }
   };
 
@@ -527,16 +552,29 @@ export function TreasuryView({
 
           {tab === 'exchange_rates' && (
             <div className="space-y-4">
+              <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/30 dark:text-blue-200">
+                Daily rates stored here are shared directly with the <strong>GL Posting Workbench</strong> and <strong>Month-End FX Revaluation</strong>.
+                Current reporting currency: <strong>{baseCurrency}</strong> (change in Accounting → Accounting Settings when no journals are posted).
+              </div>
               <form onSubmit={recordManualRate} className="rounded-xl border border-slate-200 bg-white p-4 dark:border-[#1E3552] dark:bg-[#0E1C2E]">
-                <div className="mb-3">
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">Daily RBZ exchange rates</h3>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Fetch the published rate for a date and currency. Rates are stored here and reused by journal transactions.
-                    If the RBZ portal blocks lookup, verify the published rate and record it manually.
-                  </p>
-                </div>
-                <div className="grid grid-cols-1 items-end gap-3 md:grid-cols-4">
+                <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
                   <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">Daily RBZ exchange rates</h3>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Fetch the published rate for a date and currency, or record the verified RBZ quote directly into Treasury.
+                    </p>
+                  </div>
+                  <a
+                    href={RBZ_PORTAL_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-blue-600 hover:bg-slate-50 dark:border-slate-600 dark:text-sky-400 dark:hover:bg-[#14263D]"
+                  >
+                    Open RBZ Portal <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+                <div className="grid grid-cols-1 items-end gap-3 md:grid-cols-12">
+                  <div className="md:col-span-2">
                     <label className={labelCls}>Rate date</label>
                     <input type="date" required value={rateDate} onChange={(event) => {
                       setRateDate(event.target.value);
@@ -544,7 +582,7 @@ export function TreasuryView({
                       setRateStatus('');
                     }} className={inputCls} />
                   </div>
-                  <div>
+                  <div className="md:col-span-3">
                     <label className={labelCls}>Currency</label>
                     <select required value={rateCurrency} onChange={(event) => {
                       setRateCurrency(event.target.value);
@@ -556,18 +594,38 @@ export function TreasuryView({
                       ))}
                     </select>
                   </div>
-                  <div>
-                    <label className={labelCls}>Rate ({baseCurrency} per 1 {rateCurrency})</label>
+                  <div className="md:col-span-2">
+                    <label className={labelCls}>Quote format</label>
+                    <select
+                      value={rateQuoteMode}
+                      onChange={(event) => setRateQuoteMode(event.target.value as 'direct' | 'inverse')}
+                      className={inputCls}
+                    >
+                      <option value="direct">{baseCurrency} per 1 {rateCurrency}</option>
+                      <option value="inverse">{rateCurrency} per 1 {baseCurrency}</option>
+                    </select>
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className={labelCls}>
+                      Rate ({rateQuoteMode === 'direct' ? `${baseCurrency}/1 ${rateCurrency}` : `${rateCurrency}/1 ${baseCurrency}`})
+                    </label>
                     <input required type="number" min="0.00000001" step="any" value={rateValue} onChange={(event) => setRateValue(event.target.value)} className={inputCls} />
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex gap-2 md:col-span-3">
                     <button type="button" onClick={fetchRbzRate} disabled={rateBusy} className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-50 dark:border-slate-600 dark:text-slate-200">
                       <RefreshCw className={`h-3.5 w-3.5 ${rateBusy ? 'animate-spin' : ''}`} /> Fetch RBZ
                     </button>
-                    {canEdit && <button type="submit" disabled={rateBusy || !rateValue} className="flex-1 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Record rate</button>}
+                    {canEdit && <button type="submit" disabled={rateBusy || !rateValue} className="flex-1 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Save rate</button>}
                   </div>
                 </div>
-                {rateStatus && <p role="status" className="mt-3 text-xs text-slate-600 dark:text-slate-300">{rateStatus}</p>}
+                {rateValue && Number(rateValue) > 0 && (
+                  <p className="mt-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    Stored equivalent: 1 {rateCurrency} = {(rateQuoteMode === 'inverse' ? 1 / Number(rateValue) : Number(rateValue)).toLocaleString(undefined, { maximumFractionDigits: 8 })} {baseCurrency}
+                    {' · '}
+                    1 {baseCurrency} = {(rateQuoteMode === 'inverse' ? Number(rateValue) : 1 / Number(rateValue)).toLocaleString(undefined, { maximumFractionDigits: 6 })} {rateCurrency}
+                  </p>
+                )}
+                {rateStatus && <p role="status" className="mt-2 text-xs text-slate-600 dark:text-slate-300">{rateStatus}</p>}
               </form>
 
               <DataTable<any>
@@ -579,12 +637,46 @@ export function TreasuryView({
                   { key: 'rate_date', label: 'Rate Date' },
                   { key: 'base_currency', label: 'Reporting Currency' },
                   { key: 'transaction_currency', label: 'Transaction Currency' },
-                  { key: 'rate', label: 'Rate', align: 'right', render: (rate) => Number(rate.rate).toLocaleString(undefined, { maximumFractionDigits: 8 }) },
+                  {
+                    key: 'rate',
+                    label: `Rate (${baseCurrency} per 1 Txn)`,
+                    align: 'right',
+                    render: (rate) => Number(rate.rate).toLocaleString(undefined, { maximumFractionDigits: 8 }),
+                  },
+                  {
+                    key: 'inverse_rate',
+                    label: `Inverse (Txn per 1 ${baseCurrency})`,
+                    align: 'right',
+                    render: (rate) => Number(rate.rate) > 0 ? (1 / Number(rate.rate)).toLocaleString(undefined, { maximumFractionDigits: 6 }) : '—',
+                  },
                   { key: 'source', label: 'Source' },
                   { key: 'recorded_at', label: 'Recorded At', render: (rate) => String(rate.recorded_at || '').replace('T', ' ').slice(0, 16) },
-                  { key: 'source_url', label: 'RBZ Source', render: (rate) => <a href={rate.source_url} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-sky-400">Open portal</a> },
+                  {
+                    key: 'source_url',
+                    label: 'RBZ Source',
+                    render: (rate) => (
+                      <a href={rate.source_url || RBZ_PORTAL_URL} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-sky-400">
+                        Open portal <ExternalLink className="h-3 w-3" />
+                      </a>
+                    ),
+                  },
                 ]}
-                emptyText="No exchange rates have been stored. Fetch an RBZ rate for the transaction date."
+                actionsHeader={canDelete ? 'Action' : undefined}
+                renderActions={
+                  canDelete
+                    ? (rate) => (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteRate(rate)}
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/30"
+                          title="Delete unused exchange rate"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> Delete
+                        </button>
+                      )
+                    : undefined
+                }
+                emptyText="No exchange rates have been stored. Fetch an RBZ rate or record a verified rate for the transaction date."
               />
             </div>
           )}

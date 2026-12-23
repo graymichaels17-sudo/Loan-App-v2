@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, RotateCcw } from 'lucide-react';
-import { apiFetch, canPerm, fmtMoney, PermissionMatrix, User } from '../lib/api';
+import { apiFetch, canPerm, fmtMoney, getActiveCurrency, PermissionMatrix, User } from '../lib/api';
 import {
   ConfirmModal,
   DataTable,
@@ -168,7 +168,7 @@ export function RolloversView({
               </select>
             </div>
             <div>
-              <label className={labelCls}>Rollover Fee ($)</label>
+              <label className={labelCls}>Rollover Fee ({getActiveCurrency().code})</label>
               <MoneyInput value={fee} onChange={setFee} />
             </div>
             <div>

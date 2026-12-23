@@ -541,7 +541,16 @@ apiRouter.post('/loan-applications/:id/convert', requireAuth, requirePermission(
 apiRouter.post('/portal/logout', (req, res) => {
   const token = String(req.cookies?.mf_portal_session || '');
   if (token) store.borrower_sessions.delete(token);
-  res.setHeader('Set-Cookie', 'mf_portal_session=; Path=/; Max-Age=0');
+  const secure = isSecureRequest(req);
+  const parts = [
+    'mf_portal_session=',
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) parts.push('Secure', 'Partitioned');
+  res.setHeader('Set-Cookie', parts.join('; '));
   res.json({ ok: true });
 });
 
@@ -2360,8 +2369,41 @@ apiRouter.post('/accounting/periods/:id/reopen', requireAuth, requireAdmin, (req
   }
 });
 
-apiRouter.get('/accounting/exchange-rates', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
-  res.json(exchangeRates.listExchangeRates());
+apiRouter.get('/accounting/settings', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json(accounting.getAccountingSettings());
+});
+
+apiRouter.put('/accounting/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const b = req.body || {};
+    const { previous_base_currency, settings: updated } = accounting.updateAccountingSettings({
+      base_currency_code: b.base_currency_code,
+      currency_symbol: b.currency_symbol,
+      fx_rate_display_mode: b.fx_rate_display_mode,
+      require_treasury_rate: b.require_treasury_rate,
+    });
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: updated.base_currency_code !== previous_base_currency ? 'REPORTING_CURRENCY_CHANGED' : 'ACCOUNTING_SETTINGS_UPDATED',
+      entity_ref: updated.base_currency_code,
+      summary: updated.base_currency_code !== previous_base_currency
+        ? `Changed reporting currency from ${previous_base_currency} to ${updated.base_currency_code} (symbol: ${updated.currency_symbol}).`
+        : `Updated accounting settings (currency: ${updated.base_currency_code}, FX mode: ${updated.fx_rate_display_mode}, require Treasury rate: ${updated.require_treasury_rate}).`,
+    });
+    persistStore();
+    res.json(updated);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/accounting/exchange-rates', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  res.json(exchangeRates.listExchangeRates({
+    rate_date: req.query.rate_date ? String(req.query.rate_date) : undefined,
+    base_currency: req.query.base_currency ? String(req.query.base_currency) : undefined,
+    transaction_currency: req.query.transaction_currency ? String(req.query.transaction_currency) : undefined,
+  }));
 });
 
 apiRouter.post('/accounting/exchange-rates/lookup', requireAuth, requirePermission('Accounting', 'view'), async (req, res) => {
@@ -2373,8 +2415,13 @@ apiRouter.post('/accounting/exchange-rates/lookup', requireAuth, requirePermissi
     );
     if (!rate.cached || rate.source !== 'Base currency') persistStore();
     res.json(rate);
-  } catch (err) {
-    res.status(503).json({ error: err instanceof Error ? err.message : String(err) });
+  } catch (err: any) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : String(err),
+      blocked: Boolean(err?.blocked),
+      source_url: exchangeRates.RBZ_EXCHANGE_RATE_URL,
+      nearest_rate: err?.nearest_rate || null,
+    });
   }
 });
 
@@ -2385,7 +2432,7 @@ apiRouter.post('/accounting/exchange-rates', requireAuth, requirePermission('Acc
       base_currency: accounting.getBaseCurrencyCode(),
       transaction_currency: String(req.body?.transaction_currency || ''),
       rate: Number(req.body?.rate),
-      source: 'RBZ manual',
+      source: req.body?.source === 'RBZ' ? 'RBZ' : 'RBZ manual',
       recorded_by: req.user!.id,
     });
     audit.logAudit({
@@ -2393,7 +2440,7 @@ apiRouter.post('/accounting/exchange-rates', requireAuth, requirePermission('Acc
       module: 'Accounting',
       action: 'RBZ_RATE_RECORDED',
       entity_ref: `${rate.rate_date}-${rate.transaction_currency}`,
-      summary: `Recorded RBZ rate ${rate.rate} ${rate.base_currency}/${rate.transaction_currency}.`,
+      summary: `Recorded RBZ rate ${rate.rate} ${rate.base_currency}/${rate.transaction_currency} into Treasury.`,
     });
     persistStore();
     res.status(201).json(rate);
@@ -2402,10 +2449,30 @@ apiRouter.post('/accounting/exchange-rates', requireAuth, requirePermission('Acc
   }
 });
 
-apiRouter.get('/treasury/exchange-rates', requireAuth, requirePermission('Treasury', 'view'), (_req, res) => {
+apiRouter.delete('/accounting/exchange-rates/:id', requireAuth, requirePermission('Accounting', 'delete'), (req: AuthedRequest, res) => {
+  try {
+    const deleted = exchangeRates.deleteExchangeRate(Number(req.params.id));
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'RBZ_RATE_DELETED',
+      entity_ref: `${deleted.rate_date}-${deleted.transaction_currency}`,
+      summary: `Deleted unused exchange rate ${deleted.rate} ${deleted.base_currency}/${deleted.transaction_currency}.`,
+    });
+    persistStore();
+    res.json({ ok: true, deleted });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/treasury/exchange-rates', requireAuth, requirePermission('Treasury', 'view'), (req, res) => {
   res.json({
     base_currency: accounting.getBaseCurrencyCode(),
-    rates: exchangeRates.listExchangeRates(),
+    rates: exchangeRates.listExchangeRates({
+      rate_date: req.query.rate_date ? String(req.query.rate_date) : undefined,
+      transaction_currency: req.query.transaction_currency ? String(req.query.transaction_currency) : undefined,
+    }),
   });
 });
 
@@ -2418,8 +2485,13 @@ apiRouter.post('/treasury/exchange-rates/lookup', requireAuth, requirePermission
     );
     if (!rate.cached || rate.source !== 'Base currency') persistStore();
     res.json(rate);
-  } catch (err) {
-    res.status(503).json({ error: err instanceof Error ? err.message : String(err) });
+  } catch (err: any) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : String(err),
+      blocked: Boolean(err?.blocked),
+      source_url: exchangeRates.RBZ_EXCHANGE_RATE_URL,
+      nearest_rate: err?.nearest_rate || null,
+    });
   }
 });
 
@@ -2430,7 +2502,7 @@ apiRouter.post('/treasury/exchange-rates', requireAuth, requirePermission('Treas
       base_currency: accounting.getBaseCurrencyCode(),
       transaction_currency: String(req.body?.transaction_currency || ''),
       rate: Number(req.body?.rate),
-      source: 'RBZ manual',
+      source: req.body?.source === 'RBZ' ? 'RBZ' : 'RBZ manual',
       recorded_by: req.user!.id,
     });
     audit.logAudit({
@@ -2442,6 +2514,23 @@ apiRouter.post('/treasury/exchange-rates', requireAuth, requirePermission('Treas
     });
     persistStore();
     res.status(201).json(rate);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.delete('/treasury/exchange-rates/:id', requireAuth, requirePermission('Treasury', 'delete'), (req: AuthedRequest, res) => {
+  try {
+    const deleted = exchangeRates.deleteExchangeRate(Number(req.params.id));
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Treasury',
+      action: 'RBZ_RATE_DELETED',
+      entity_ref: `${deleted.rate_date}-${deleted.transaction_currency}`,
+      summary: `Deleted unused exchange rate ${deleted.rate} ${deleted.base_currency}/${deleted.transaction_currency}.`,
+    });
+    persistStore();
+    res.json({ ok: true, deleted });
   } catch (err) {
     handleError(res, err);
   }
@@ -2742,13 +2831,27 @@ apiRouter.post('/accounting/journal-entry', requireAuth, requirePermission('Acco
       tax_code_id: l.tax_code_id ? Number(l.tax_code_id) : null,
       dimensions: l.dimensions && typeof l.dimensions === 'object' ? l.dimensions : {},
     }));
+    const currencyCode = b.currency_code ? String(b.currency_code).trim().toUpperCase() : accounting.getBaseCurrencyCode();
+    const baseCurrency = accounting.getBaseCurrencyCode();
+    const exchangeRate = b.exchange_rate == null ? 1 : Number(b.exchange_rate);
+    if (currencyCode !== baseCurrency && accounting.getAccountingSettings().require_treasury_rate) {
+      const stored = store.exchange_rates.some((rate) =>
+        rate.rate_date === String(b.entry_date || '') &&
+        rate.base_currency === baseCurrency &&
+        rate.transaction_currency === currencyCode &&
+        Math.abs(Number(rate.rate) - exchangeRate) <= 1e-8
+      );
+      if (!stored) {
+        throw new Error(`Daily RBZ rate for ${baseCurrency}/${currencyCode} on ${String(b.entry_date || '')} must be stored in Treasury before posting. Click "+ Record Rate" in the GL Workbench to store it.`);
+      }
+    }
     const request = submitManualJournalRequest({
       entry_date: b.entry_date,
       description: b.description,
       lines,
       reference: b.reference || null,
-      currency_code: b.currency_code ? String(b.currency_code) : accounting.getBaseCurrencyCode(),
-      exchange_rate: b.exchange_rate == null ? 1 : Number(b.exchange_rate),
+      currency_code: currencyCode,
+      exchange_rate: exchangeRate,
       auto_reverse_date: b.auto_reverse_date ? String(b.auto_reverse_date) : null,
     }, req.user!.id, Array.isArray(b.evidence_ids) ? b.evidence_ids.map(Number) : []);
     persistStore();
@@ -2760,34 +2863,50 @@ apiRouter.post('/accounting/journal-entry', requireAuth, requirePermission('Acco
 
 apiRouter.post('/accounting/journal-batch', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
   const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+  const evidenceIds = Array.isArray(req.body?.evidence_ids) ? req.body.evidence_ids.map(Number) : [];
   if (entries.length < 1 || entries.length > 100) {
-    res.status(400).json({ error: 'Import batch must contain between 1 and 100 journals.' });
+    res.status(400).json({ error: 'Batch must contain between 1 and 100 journals.' });
     return;
   }
   try {
+    const baseCurrency = accounting.getBaseCurrencyCode();
+    const requireTreasuryRate = accounting.getAccountingSettings().require_treasury_rate;
     const prepared = entries.map((entry: any, index: number) => {
       const lines = (Array.isArray(entry.lines) ? entry.lines : []).map((line: any) => ({
         account: line.account,
-        debit: toCents(line.debit || 0),
-        credit: toCents(line.credit || 0),
+        debit: entry._in_cents ? roundCents(line.debit || 0) : toCents(line.debit || 0),
+        credit: entry._in_cents ? roundCents(line.credit || 0) : toCents(line.credit || 0),
         memo: line.memo || null,
         location: line.location || null,
         cost_center_id: line.cost_center_id ? Number(line.cost_center_id) : null,
         tax_code_id: line.tax_code_id ? Number(line.tax_code_id) : null,
         dimensions: line.dimensions && typeof line.dimensions === 'object' ? line.dimensions : {},
       }));
+      const currencyCode = entry.currency_code ? String(entry.currency_code).trim().toUpperCase() : baseCurrency;
+      const exchangeRate = entry.exchange_rate == null ? 1 : Number(entry.exchange_rate);
       const journal: accounting.JournalInput = {
         entry_date: String(entry.entry_date || ''),
         description: String(entry.description || ''),
         reference: entry.reference ? String(entry.reference) : null,
         lines,
-        currency_code: entry.currency_code ? String(entry.currency_code) : accounting.getBaseCurrencyCode(),
-        exchange_rate: entry.exchange_rate == null ? 1 : Number(entry.exchange_rate),
+        currency_code: currencyCode,
+        exchange_rate: exchangeRate,
         auto_reverse_date: entry.auto_reverse_date ? String(entry.auto_reverse_date) : null,
       };
+      if (currencyCode !== baseCurrency && requireTreasuryRate) {
+        const stored = store.exchange_rates.some((rate) =>
+          rate.rate_date === journal.entry_date &&
+          rate.base_currency === baseCurrency &&
+          rate.transaction_currency === currencyCode &&
+          Math.abs(Number(rate.rate) - exchangeRate) <= 1e-8
+        );
+        if (!stored) {
+          throw new Error(`Journal ${index + 1} (${journal.reference || journal.entry_date}): daily RBZ rate for ${baseCurrency}/${currencyCode} on ${journal.entry_date} must be stored in Treasury before posting.`);
+        }
+      }
       const preview = accounting.preflightJournal(journal);
       if (!preview.valid) {
-        throw new Error(`Imported journal ${index + 1} (${journal.reference || journal.entry_date}): ${preview.errors.join(' ')}`);
+        throw new Error(`Journal ${index + 1} (${journal.reference || journal.entry_date}): ${preview.errors.join(' ')}`);
       }
       return journal;
     });
@@ -2797,7 +2916,9 @@ apiRouter.post('/accounting/journal-batch', requireAuth, requirePermission('Acco
     const auditSnapshot = store.audit_logs.slice();
     const countersSnapshot = { ...store.counters };
     try {
-      const requests = prepared.map((journal) => submitManualJournalRequest(journal, req.user!.id));
+      const requests = prepared.map((journal, idx) =>
+        submitManualJournalRequest(journal, req.user!.id, idx === 0 ? evidenceIds : [])
+      );
       persistStore();
       res.status(202).json({ pending_approval: true, count: requests.length, approval_requests: requests });
     } catch (error) {
