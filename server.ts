@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { apiRouter } from './server/routes.js';
 import { initDatabase, DB_PATH, runDailyBackupIfNeeded } from './server/db.js';
 import { runMonthlyEclAutoPostIfDue } from './server/models/reports.js';
+import * as accounting from './server/models/accounting.js';
 import { initStore, persistStore } from './server/store.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -14,12 +15,28 @@ async function startServer() {
   const dbEngine = await initDatabase();
   initStore(true);
   console.log(`Database ready (${dbEngine}) at ${DB_PATH}`);
+  const initialReversals = accounting.runDueAutoReversals();
+  if (initialReversals.processed.length) {
+    persistStore();
+    console.log(`Processed ${initialReversals.processed.length} scheduled journal reversal(s)`);
+  }
+  for (const failure of initialReversals.failures) {
+    console.error(`Scheduled reversal for JE-${failure.journal_id} failed: ${failure.error}`);
+  }
   try {
     const initialBackup = runDailyBackupIfNeeded(30);
     if (initialBackup) console.log(`Daily backup created at ${initialBackup}`);
     if (runMonthlyEclAutoPostIfDue()) {
       persistStore();
       console.log('Auto-posted prior month IFRS 9 ECL adjustment');
+    }
+    const reversals = accounting.runDueAutoReversals();
+    if (reversals.processed.length) {
+      persistStore();
+      console.log(`Processed ${reversals.processed.length} scheduled journal reversal(s)`);
+    }
+    for (const failure of reversals.failures) {
+      console.error(`Scheduled reversal for JE-${failure.journal_id} failed: ${failure.error}`);
     }
   } catch (err) {
     console.warn('Initial daily backup skipped:', err);

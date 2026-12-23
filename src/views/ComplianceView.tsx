@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck, RefreshCw, CheckCircle2, XCircle } from 'lucide-react';
 import { apiFetch, fmtMoney } from '../lib/api';
-import { DataTable, StatusBadge, inputCls, labelCls } from '../components/ui/Common';
+import { DataTable, Modal, StatusBadge, inputCls, labelCls } from '../components/ui/Common';
 
 export function ComplianceView({
   onToast,
@@ -12,6 +12,7 @@ export function ComplianceView({
   const [requests, setRequests] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [policy, setPolicy] = useState({ enabled: false, threshold_cents: 500000 });
+  const [reviewRequest, setReviewRequest] = useState<any | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -77,6 +78,14 @@ export function ComplianceView({
       onToast('error', err instanceof Error ? err.message : 'Unable to update maker-checker policy.');
     }
   };
+
+  const reviewJournal = reviewRequest?.action === 'journal_reversal'
+    ? reviewRequest.payload?.original_entry
+    : reviewRequest?.payload;
+  const reviewLines = Array.isArray(reviewJournal?.lines) ? reviewJournal.lines : [];
+  const reviewEvidence = reviewRequest?.action === 'journal_reversal'
+    ? reviewJournal?.evidence || []
+    : reviewRequest?.evidence || [];
 
   return (
     <div className="space-y-5">
@@ -150,6 +159,13 @@ export function ComplianceView({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  onClick={() => setReviewRequest(request)}
+                  className="px-2 py-1 text-xs rounded bg-slate-100 dark:bg-slate-800"
+                >
+                  Review
+                </button>
+                <button
+                  type="button"
                   onClick={() => decide(request.id, 'Approved')}
                   title="Approve"
                   className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
@@ -201,6 +217,79 @@ export function ComplianceView({
           />
         </div>
       </div>
+
+      <Modal
+        open={Boolean(reviewRequest)}
+        title={reviewRequest ? `Review ${reviewRequest.entity_ref}` : 'Review approval'}
+        onClose={() => setReviewRequest(null)}
+        widthClass="max-w-4xl"
+      >
+        {reviewRequest && (
+          <div className="space-y-4">
+            <div className="grid gap-2 text-sm sm:grid-cols-2">
+              <div><span className="text-slate-500">Action:</span> {reviewRequest.action}</div>
+              <div><span className="text-slate-500">Maker:</span> {reviewRequest.requested_by_name}</div>
+              <div className="sm:col-span-2"><span className="text-slate-500">Summary:</span> {reviewRequest.summary}</div>
+            </div>
+            {(reviewRequest.action === 'journal_entry' || reviewRequest.action === 'journal_reversal') && reviewJournal && (
+              <>
+                {reviewRequest.action === 'journal_reversal' && (
+                  <p className="text-sm font-semibold">
+                    Original JE-{reviewJournal.id} · {reviewJournal.entry_date} · {reviewJournal.posting_group || 'system'}
+                    {reviewJournal.description ? ` · ${reviewJournal.description}` : ''}
+                  </p>
+                )}
+                <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700">
+                  <table className="min-w-full text-xs">
+                    <thead className="bg-slate-50 text-left uppercase text-slate-500 dark:bg-slate-800">
+                      <tr>
+                        <th className="px-3 py-2">Account</th>
+                        <th className="px-3 py-2">Location</th>
+                        <th className="px-3 py-2">Cost Center</th>
+                        <th className="px-3 py-2 text-right">Debit</th>
+                        <th className="px-3 py-2 text-right">Credit</th>
+                        <th className="px-3 py-2">Memo</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
+                      {reviewLines.map((line: any, index: number) => (
+                        <tr key={index}>
+                          <td className="px-3 py-2">{line.account_label || line.account}</td>
+                          <td className="px-3 py-2">{line.location || '—'}</td>
+                          <td className="px-3 py-2">{line.cost_center_name || '—'}</td>
+                          <td className="px-3 py-2 text-right">{fmtMoney(line.debit)}</td>
+                          <td className="px-3 py-2 text-right">{fmtMoney(line.credit)}</td>
+                          <td className="px-3 py-2">{line.memo || ''}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div>
+                  <h3 className="mb-2 text-sm font-semibold">Supporting evidence</h3>
+                  {reviewEvidence.length === 0 ? (
+                    <p className="text-xs text-slate-500">No evidence attached.</p>
+                  ) : (
+                    <ul className="space-y-1">
+                      {reviewEvidence.map((item: any) => (
+                        <li key={item.id}>
+                          <a
+                            href={`/api/accounting/evidence/${item.id}`}
+                            className="text-sm text-blue-600 hover:underline dark:text-blue-400"
+                          >
+                            {item.filename}
+                          </a>
+                          <span className="ml-2 text-xs text-slate-500">({(item.size_bytes / 1024).toFixed(0)} KB)</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

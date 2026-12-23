@@ -8,6 +8,7 @@ const require = createRequire(import.meta.url);
 export const DB_DIR = path.resolve(process.cwd(), 'data');
 export const DB_PATH = path.join(DB_DIR, 'microfinance.db');
 export const BACKUP_DIR = path.join(DB_DIR, 'backups');
+export const JOURNAL_EVIDENCE_DIR = path.join(DB_DIR, 'journal-evidence');
 
 const KV_KEYS = ['company_details', 'payroll_settings', 'accounting_settings', 'counters'] as const;
 const TRANSIENT_KEYS = new Set(['sessions', 'borrower_sessions', 'login_attempts', 'recovery_attempts', ...KV_KEYS]);

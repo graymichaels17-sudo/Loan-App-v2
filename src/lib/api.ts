@@ -203,7 +203,7 @@ export function downloadCsv(
   URL.revokeObjectURL(url);
 }
 
-export function parseCsvText(csvText: string): Array<Record<string, string>> {
+export function parseCsvText(csvText: string, delimiter = ','): Array<Record<string, string>> {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
@@ -223,7 +223,7 @@ export function parseCsvText(csvText: string): Array<Record<string, string>> {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === delimiter) {
       row.push(field.trim());
       field = '';
     } else if (ch === '\r' && next === '\n') {

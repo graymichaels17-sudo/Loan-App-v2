@@ -2,6 +2,7 @@
 data/*.db
 data/*.db-*
 data/backups/
+data/journal-evidence/
 app/*.db
 exports/*
 

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Vault, ArrowLeftRight, CheckCheck, Plus, Landmark, DollarSign } from 'lucide-react';
+import { Vault, ArrowLeftRight, CheckCheck, Plus, Landmark, DollarSign, RefreshCw } from 'lucide-react';
 import { apiFetch, canPerm, fmtMoney, PermissionMatrix, todayStr, User } from '../lib/api';
+import { SUPPORTED_CURRENCIES } from '../lib/currencies';
 import {
   DataTable,
   Modal,
@@ -30,6 +31,13 @@ export function TreasuryView({
   const [statements, setStatements] = useState<any[]>([]);
   const [facilities, setFacilities] = useState<any[]>([]);
   const [fundingTxs, setFundingTxs] = useState<any[]>([]);
+  const [exchangeRates, setExchangeRates] = useState<any[]>([]);
+  const [baseCurrency, setBaseCurrency] = useState('USD');
+  const [rateDate, setRateDate] = useState(todayStr());
+  const [rateCurrency, setRateCurrency] = useState('ZAR');
+  const [rateValue, setRateValue] = useState('');
+  const [rateStatus, setRateStatus] = useState('');
+  const [rateBusy, setRateBusy] = useState(false);
   const [paymentLinks, setPaymentLinks] = useState<any[]>([]);
   const [activeLoans, setActiveLoans] = useState<any[]>([]);
   const [linkModal, setLinkModal] = useState(false);
@@ -85,24 +93,73 @@ export function TreasuryView({
   const loadAll = async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{
-        accounts: any[];
-        statements: any[];
-        facilities: any[];
-        funding_transactions: any[];
-        payment_links?: any[];
-      }>('/api/treasury/overview');
+      const [res, rateRes, loanRes] = await Promise.all([
+        apiFetch<{
+          accounts: any[];
+          statements: any[];
+          facilities: any[];
+          funding_transactions: any[];
+          payment_links?: any[];
+        }>('/api/treasury/overview'),
+        apiFetch<{ base_currency: string; rates: any[] }>('/api/treasury/exchange-rates'),
+        apiFetch<any[]>('/api/loans?status=Active'),
+      ]);
       setAccounts(res.accounts || []);
       setStatements(res.statements || []);
       setFacilities(res.facilities || []);
       setFundingTxs(res.funding_transactions || []);
       setPaymentLinks(res.payment_links || []);
-      const loanRes = await apiFetch<any[]>('/api/loans?status=Active');
+      setBaseCurrency(rateRes.base_currency || 'USD');
+      setRateCurrency((current) => current === rateRes.base_currency
+        ? SUPPORTED_CURRENCIES.find((currency) => currency.code !== rateRes.base_currency)?.code || ''
+        : current);
+      setExchangeRates(rateRes.rates || []);
       setActiveLoans(loanRes || []);
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Failed to load treasury module');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const fetchRbzRate = async () => {
+    setRateBusy(true);
+    setRateStatus('');
+    try {
+      const rate = await apiFetch<any>('/api/treasury/exchange-rates/lookup', {
+        method: 'POST',
+        json: { rate_date: rateDate, transaction_currency: rateCurrency },
+      });
+      setRateValue(String(rate.rate));
+      setRateStatus(`${rate.cached ? 'Saved' : 'RBZ'} rate: ${rate.rate} ${baseCurrency} per 1 ${rateCurrency}.`);
+      const result = await apiFetch<{ rates: any[] }>('/api/treasury/exchange-rates');
+      setExchangeRates(result.rates || []);
+    } catch (error) {
+      setRateStatus(error instanceof Error ? error.message : 'RBZ rate lookup failed.');
+    } finally {
+      setRateBusy(false);
+    }
+  };
+
+  const recordManualRate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setRateBusy(true);
+    try {
+      const rate = await apiFetch<any>('/api/treasury/exchange-rates', {
+        method: 'POST',
+        json: { rate_date: rateDate, transaction_currency: rateCurrency, rate: Number(rateValue) },
+      });
+      setRateValue(String(rate.rate));
+      setRateStatus(`Recorded published rate: ${rate.rate} ${baseCurrency} per 1 ${rateCurrency}.`);
+      const result = await apiFetch<{ rates: any[] }>('/api/treasury/exchange-rates');
+      setExchangeRates(result.rates || []);
+      onToast('success', 'Exchange rate saved for Treasury and journal posting.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to record the exchange rate.';
+      setRateStatus(message);
+      onToast('error', message);
+    } finally {
+      setRateBusy(false);
     }
   };
 
@@ -250,6 +307,7 @@ export function TreasuryView({
     .filter((f) => f.facility_type !== 'Equity Injection')
     .reduce((s, f) => s + f.outstanding_principal, 0);
   const unreconciledCount = statements.filter((s) => !s.reconciled).length;
+  const formatTreasuryMoney = (cents: number) => fmtMoney(cents, `${baseCurrency} `);
 
   return (
     <div className="space-y-5">
@@ -293,14 +351,14 @@ export function TreasuryView({
         <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4">
           <div className="text-xs font-medium text-slate-500 dark:text-[#8DA6C4]">Total Cash &amp; Bank Liquidity</div>
           <div className="text-xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
-            {fmtMoney(totalLiquidity)}
+            {formatTreasuryMoney(totalLiquidity)}
           </div>
           <div className="text-[11px] text-slate-500 dark:text-[#8DA6C4] mt-0.5">Across {accounts.length} treasury accounts</div>
         </div>
         <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4">
           <div className="text-xs font-medium text-slate-500 dark:text-[#8DA6C4]">Wholesale Debt Outstanding (GL 2200)</div>
           <div className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-            {fmtMoney(totalDebt)}
+            {formatTreasuryMoney(totalDebt)}
           </div>
           <div className="text-[11px] text-slate-500 dark:text-[#8DA6C4] mt-0.5">Active credit lines &amp; term loans</div>
         </div>
@@ -319,6 +377,7 @@ export function TreasuryView({
           { id: 'reconciliation', label: 'Bank Reconciliation', badge: unreconciledCount },
           { id: 'payment_links', label: 'Payment Links', badge: paymentLinks.filter((link) => link.status === 'Active').length },
           { id: 'facilities', label: 'Funding & Capital Facilities', badge: facilities.length },
+          { id: 'exchange_rates', label: 'FX Rates' },
         ]}
         active={tab}
         onChange={setTab}
@@ -346,7 +405,7 @@ export function TreasuryView({
                     </div>
                     <div className="text-sm font-bold text-slate-900 dark:text-white mt-1">{acc.name}</div>
                     <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-3">
-                      {fmtMoney(acc.balance)}
+                      {formatTreasuryMoney(acc.balance)}
                     </div>
                   </div>
                   <div className="mt-4 pt-3 border-t border-slate-100 dark:border-[#17304D] flex items-center justify-between text-xs text-slate-500 dark:text-[#8DA6C4]">
@@ -401,7 +460,7 @@ export function TreasuryView({
                     key: 'amount',
                     label: 'Amount',
                     align: 'right',
-                    render: (r) => fmtMoney(r.amount),
+                    render: (r) => formatTreasuryMoney(r.amount),
                     csvValue: (r) => (r.amount / 100).toFixed(2),
                   },
                   {
@@ -436,7 +495,7 @@ export function TreasuryView({
                   key: 'amount',
                   label: 'Amount',
                   align: 'right',
-                  render: (row) => fmtMoney(row.amount),
+                  render: (row) => formatTreasuryMoney(row.amount),
                   csvValue: (row) => (row.amount / 100).toFixed(2),
                 },
                 { key: 'expires_at', label: 'Expires' },
@@ -466,6 +525,70 @@ export function TreasuryView({
             />
           )}
 
+          {tab === 'exchange_rates' && (
+            <div className="space-y-4">
+              <form onSubmit={recordManualRate} className="rounded-xl border border-slate-200 bg-white p-4 dark:border-[#1E3552] dark:bg-[#0E1C2E]">
+                <div className="mb-3">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">Daily RBZ exchange rates</h3>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Fetch the published rate for a date and currency. Rates are stored here and reused by journal transactions.
+                    If the RBZ portal blocks lookup, verify the published rate and record it manually.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 items-end gap-3 md:grid-cols-4">
+                  <div>
+                    <label className={labelCls}>Rate date</label>
+                    <input type="date" required value={rateDate} onChange={(event) => {
+                      setRateDate(event.target.value);
+                      setRateValue('');
+                      setRateStatus('');
+                    }} className={inputCls} />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Currency</label>
+                    <select required value={rateCurrency} onChange={(event) => {
+                      setRateCurrency(event.target.value);
+                      setRateValue('');
+                      setRateStatus('');
+                    }} className={inputCls}>
+                      {SUPPORTED_CURRENCIES.filter((currency) => currency.code !== baseCurrency).map((currency) => (
+                        <option key={currency.code} value={currency.code}>{currency.code} — {currency.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className={labelCls}>Rate ({baseCurrency} per 1 {rateCurrency})</label>
+                    <input required type="number" min="0.00000001" step="any" value={rateValue} onChange={(event) => setRateValue(event.target.value)} className={inputCls} />
+                  </div>
+                  <div className="flex gap-2">
+                    <button type="button" onClick={fetchRbzRate} disabled={rateBusy} className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-50 dark:border-slate-600 dark:text-slate-200">
+                      <RefreshCw className={`h-3.5 w-3.5 ${rateBusy ? 'animate-spin' : ''}`} /> Fetch RBZ
+                    </button>
+                    {canEdit && <button type="submit" disabled={rateBusy || !rateValue} className="flex-1 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Record rate</button>}
+                  </div>
+                </div>
+                {rateStatus && <p role="status" className="mt-3 text-xs text-slate-600 dark:text-slate-300">{rateStatus}</p>}
+              </form>
+
+              <DataTable<any>
+                rowKey={(rate) => rate.id}
+                rows={exchangeRates}
+                searchPlaceholder="Search exchange rates..."
+                exportName="treasury_exchange_rates"
+                columns={[
+                  { key: 'rate_date', label: 'Rate Date' },
+                  { key: 'base_currency', label: 'Reporting Currency' },
+                  { key: 'transaction_currency', label: 'Transaction Currency' },
+                  { key: 'rate', label: 'Rate', align: 'right', render: (rate) => Number(rate.rate).toLocaleString(undefined, { maximumFractionDigits: 8 }) },
+                  { key: 'source', label: 'Source' },
+                  { key: 'recorded_at', label: 'Recorded At', render: (rate) => String(rate.recorded_at || '').replace('T', ' ').slice(0, 16) },
+                  { key: 'source_url', label: 'RBZ Source', render: (rate) => <a href={rate.source_url} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-sky-400">Open portal</a> },
+                ]}
+                emptyText="No exchange rates have been stored. Fetch an RBZ rate for the transaction date."
+              />
+            </div>
+          )}
+
           {tab === 'facilities' && (
             <div className="space-y-4">
               <DataTable<any>
@@ -481,19 +604,19 @@ export function TreasuryView({
                     key: 'committed_amount',
                     label: 'Committed',
                     align: 'right',
-                    render: (r) => fmtMoney(r.committed_amount),
+                    render: (r) => formatTreasuryMoney(r.committed_amount),
                   },
                   {
                     key: 'drawn_amount',
                     label: 'Drawn',
                     align: 'right',
-                    render: (r) => fmtMoney(r.drawn_amount),
+                    render: (r) => formatTreasuryMoney(r.drawn_amount),
                   },
                   {
                     key: 'outstanding_principal',
                     label: 'Outstanding',
                     align: 'right',
-                    render: (r) => fmtMoney(r.outstanding_principal),
+                    render: (r) => formatTreasuryMoney(r.outstanding_principal),
                   },
                   {
                     key: 'interest_rate',
@@ -560,13 +683,13 @@ export function TreasuryView({
                         key: 'principal_amount',
                         label: 'Principal',
                         align: 'right',
-                        render: (r) => fmtMoney(r.principal_amount),
+                        render: (r) => formatTreasuryMoney(r.principal_amount),
                       },
                       {
                         key: 'interest_amount',
                         label: 'Finance Cost',
                         align: 'right',
-                        render: (r) => fmtMoney(r.interest_amount),
+                        render: (r) => formatTreasuryMoney(r.interest_amount),
                       },
                       { key: 'reference', label: 'Reference' },
                       { key: 'notes', label: 'Notes' },
@@ -924,7 +1047,7 @@ export function TreasuryView({
         {drawTarget && (
           <form onSubmit={handleDrawdown} className="space-y-4">
             <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">
-              Available limit: <span className="font-mono font-bold">{fmtMoney(drawTarget.available_to_draw)}</span>
+              Available limit: <span className="font-mono font-bold">{formatTreasuryMoney(drawTarget.available_to_draw)}</span>
             </div>
             <div>
               <label className={labelCls}>Drawdown Amount *</label>
@@ -957,7 +1080,7 @@ export function TreasuryView({
           <form onSubmit={handleRepayFacility} className="space-y-4">
             <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">
               Outstanding principal:{' '}
-              <span className="font-mono font-bold">{fmtMoney(repayTarget.outstanding_principal)}</span>
+              <span className="font-mono font-bold">{formatTreasuryMoney(repayTarget.outstanding_principal)}</span>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>

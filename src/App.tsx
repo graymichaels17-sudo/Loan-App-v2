@@ -154,7 +154,7 @@ export function App() {
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = typeof window !== 'undefined' ? localStorage.getItem('mf_theme') : null;
-    return saved === 'light' ? 'light' : 'dark';
+    return saved === 'dark' ? 'dark' : 'light';
   });
   const portalMode = typeof window !== 'undefined' &&
     (window.location.hash.toLowerCase() === '#portal' || window.location.pathname.toLowerCase() === '/portal');
@@ -561,7 +561,7 @@ export function App() {
       {/* Desktop Left Sidebar */}
       <aside
         className={`hidden md:flex flex-col shrink-0 h-full overflow-y-auto bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 transition-all duration-200 no-print ${
-          collapsed ? 'w-[68px]' : 'w-60'
+          collapsed ? 'w-[68px]' : 'w-72'
         }`}
       >
         <div className="h-14 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3">

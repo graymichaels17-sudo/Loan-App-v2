@@ -37,6 +37,61 @@ export interface LocationRow {
   active: number;
 }
 
+export interface CostCenter {
+  id: number;
+  name: string;
+  active: number;
+}
+
+export interface Dimension {
+  id: number;
+  code: string;
+  name: string;
+  active: number;
+}
+
+export type JournalStatus = 'POSTED';
+
+export interface AccountingPeriod {
+  id: number;
+  name: string;
+  start_date: string;
+  end_date: string;
+  status: 'Open' | 'Closed';
+  closed_by: number | null;
+  closed_at: string | null;
+}
+
+export interface ExchangeRate {
+  id: number;
+  rate_date: string;
+  base_currency: string;
+  transaction_currency: string;
+  rate: number;
+  source: 'RBZ' | 'RBZ manual';
+  source_url: string;
+  recorded_by: number | null;
+  recorded_at: string;
+}
+
+export interface TaxCode {
+  id: number;
+  code: string;
+  name: string;
+  rate_percent: number;
+  direction: 'input' | 'output';
+  tax_account_code: string;
+  active: number;
+}
+
+export interface PostingGroup {
+  id: number;
+  code: string;
+  name: string;
+  active: number;
+  account_mappings: Record<string, string>;
+}
+
 export interface InterestRatePreset {
   id: number;
   label: string;
@@ -230,6 +285,7 @@ export interface Account {
   type: AccountType;
   parent_id: number | null;
   is_control: number;
+  fx_revaluation_treatment?: 'pnl' | 'fctr' | 'exclude';
 }
 
 export interface JournalEntry {
@@ -242,6 +298,18 @@ export interface JournalEntry {
   location: string | null;
   created_by: number | null;
   created_at: string;
+  posting_group?: string;
+  reversal_of_id?: number | null;
+  approval_request_id?: number | null;
+  approved_by?: number | null;
+  approved_at?: string | null;
+  status?: JournalStatus;
+  base_currency?: string;
+  transaction_currency?: string;
+  exchange_rate?: number;
+  auto_reverse_date?: string | null;
+  fx_revaluation_currency?: string | null;
+  fx_revaluation_date?: string | null;
 }
 
 export interface JournalLine {
@@ -251,6 +319,25 @@ export interface JournalLine {
   debit: number;
   credit: number;
   memo: string | null;
+  location?: string | null;
+  cost_center_id?: number | null;
+  transaction_debit?: number;
+  transaction_credit?: number;
+  dimensions?: Record<string, string>;
+  tax_code_id?: number | null;
+}
+
+export interface JournalEvidence {
+  id: number;
+  storage_key: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  uploaded_by: number;
+  uploaded_at: string;
+  journal_entry_id: number | null;
+  approval_request_id: number | null;
 }
 
 export interface Budget {
@@ -670,6 +757,7 @@ export type ApprovalAction =
   | 'loan_disbursement'
   | 'bad_debt_writeoff'
   | 'journal_entry'
+  | 'journal_reversal'
   | 'application_conversion';
 
 export interface ApprovalRequest {
@@ -724,6 +812,12 @@ export interface DataStore {
   users: User[];
   permissions: Permission[];
   locations: LocationRow[];
+  cost_centers: CostCenter[];
+  dimensions: Dimension[];
+  accounting_periods: AccountingPeriod[];
+  exchange_rates: ExchangeRate[];
+  tax_codes: TaxCode[];
+  posting_groups: PostingGroup[];
   interest_rate_presets: InterestRatePreset[];
   clients: Client[];
   loan_products: LoanProduct[];
@@ -740,6 +834,7 @@ export interface DataStore {
   accounts: Account[];
   journal_entries: JournalEntry[];
   journal_lines: JournalLine[];
+  journal_evidence: JournalEvidence[];
   budgets: Budget[];
   budget_line_items: BudgetLineItem[];
   budget_monthly_amounts: BudgetMonthlyAmount[];
@@ -864,6 +959,16 @@ function createInitialStore(): DataStore {
     users: [],
     permissions: [],
     locations: [],
+    cost_centers: [],
+    dimensions: [
+      { id: 1, code: 'department', name: 'Department', active: 1 },
+      { id: 2, code: 'project', name: 'Project', active: 1 },
+      { id: 3, code: 'product', name: 'Product', active: 1 },
+    ],
+    accounting_periods: [],
+    exchange_rates: [],
+    tax_codes: [],
+    posting_groups: [],
     interest_rate_presets: [],
     clients: [],
     loan_products: [],
@@ -880,6 +985,7 @@ function createInitialStore(): DataStore {
     accounts: [],
     journal_entries: [],
     journal_lines: [],
+    journal_evidence: [],
     budgets: [],
     budget_line_items: [],
     budget_monthly_amounts: [],
@@ -935,10 +1041,14 @@ export function initStore(forceReloadFromDb = false) {
   initDatabaseSync();
   if (forceReloadFromDb || store.accounts.length === 0) {
     if (loadStoreFromDb(store) && store.accounts.length > 0) {
+      ensureGlDefaults();
       return;
     }
   }
-  if (store.accounts.length > 0) return;
+  if (store.accounts.length > 0) {
+    ensureGlDefaults();
+    return;
+  }
 
   // 1. Seed Chart of Accounts
   const accounts: Array<[string, string, AccountType, number]> = [
@@ -1192,9 +1302,34 @@ export function initStore(forceReloadFromDb = false) {
     phone: '',
     email: '',
     currency_symbol: '$',
+    base_currency_code: 'USD',
   };
 
   persistStore();
+}
+
+function ensureGlDefaults() {
+  const defaultDimensions: Array<Pick<Dimension, 'code' | 'name'>> = [
+    { code: 'department', name: 'Department' },
+    { code: 'project', name: 'Project' },
+    { code: 'product', name: 'Product' },
+  ];
+  let changed = false;
+  for (const dimension of defaultDimensions) {
+    if (!store.dimensions.some((item) => item.code === dimension.code)) {
+      store.dimensions.push({
+        ...dimension,
+        id: Math.max(0, ...store.dimensions.map((item) => item.id)) + 1,
+        active: 1,
+      });
+      changed = true;
+    }
+  }
+  if (!store.company_details.base_currency_code) {
+    store.company_details.base_currency_code = 'USD';
+    changed = true;
+  }
+  if (changed) persistStore();
 }
 
 initStore();

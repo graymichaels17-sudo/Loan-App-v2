@@ -609,7 +609,7 @@ export function updateApplicationFeeAndJournal(
   if (!changed) return;
   fee.amount = amt;
   if (dateCharged) fee.date_charged = dateCharged;
-  accounting.deleteJournalEntriesBySource('fee', fee.id);
+  accounting.reverseJournalEntriesBySource('fee', fee.id, userId);
   if (amt > 0) {
     accounting.postFeePaid(fee, userId);
   }
@@ -866,7 +866,7 @@ export function recomputeLoanRepayments(loanId: number, userId: number | null = 
     .sort((a, b) => (a.payment_date !== b.payment_date ? a.payment_date.localeCompare(b.payment_date) : a.id - b.id));
 
   for (const rep of reps) {
-    accounting.deleteJournalEntriesBySource('repayment', rep.id);
+    accounting.reverseJournalEntriesBySource('repayment', rep.id, userId);
     const alloc = allocatePayment(loanId, rep.amount, loan.interest_method, rep.payment_date);
     if (loan.interest_method === 'interest_only_balloon') {
       recalculateInterestOnlyBalloonSchedule(loanId);
@@ -915,7 +915,7 @@ export function rebuildScheduleAndReapplyRepayments(
     if (disb) {
       disb.amount = loan.principal;
       disb.disbursement_date = loan.disbursement_date || disb.disbursement_date;
-      accounting.deleteJournalEntriesBySource('disbursement', disb.id);
+      accounting.reverseJournalEntriesBySource('disbursement', disb.id, userId);
       if (disb.method !== 'Rollover' && !loan.parent_loan_id) {
         accounting.postDisbursement(disb, userId);
       }
@@ -931,7 +931,7 @@ export function rebuildScheduleAndReapplyRepayments(
     const adminFeeRow = store.fees.find((f) => f.loan_id === loanId && f.fee_type === 'Admin');
     if (adminFeeRow && adminFeeRow.amount !== loan.admin_fee) {
       adminFeeRow.amount = loan.admin_fee;
-      accounting.deleteJournalEntriesBySource('fee', adminFeeRow.id);
+      accounting.reverseJournalEntriesBySource('fee', adminFeeRow.id, userId);
       if (loan.admin_fee > 0) accounting.postFeePaid(adminFeeRow, userId);
     }
   }
@@ -1043,7 +1043,7 @@ export function deleteRepayment(repaymentId: number, userId: number | null = nul
   const rep = store.repayments.find((r) => r.id === repaymentId);
   if (!rep) throw new Error('Repayment not found.');
   const loanId = rep.loan_id;
-  accounting.deleteJournalEntriesBySource('repayment', repaymentId);
+  accounting.reverseJournalEntriesBySource('repayment', repaymentId, userId);
   store.repayments = store.repayments.filter((r) => r.id !== repaymentId);
   recomputeLoanRepayments(loanId, userId);
 }

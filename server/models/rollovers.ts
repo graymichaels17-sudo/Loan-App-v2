@@ -259,17 +259,17 @@ export function reverseRollover(rolloverId: number, userId: number | null = null
   // 1. Delete rollover record
   store.rollovers = store.rollovers.filter((r) => r.id !== rolloverId);
 
-  // 2. Delete fees & fee JEs on new loan
+  // 2. Reverse fees and preserve the original journal entries.
   const newFees = store.fees.filter((f) => f.loan_id === newLoanId);
   for (const fee of newFees) {
-    accounting.deleteJournalEntriesBySource('fee', fee.id);
+    accounting.reverseJournalEntriesBySource('fee', fee.id, userId);
   }
   store.fees = store.fees.filter((f) => f.loan_id !== newLoanId);
 
-  // 3. Delete disbursement & JE on new loan
+  // 3. Reverse the disbursement and preserve its original journal entry.
   const disbs = store.disbursements.filter((d) => d.loan_id === newLoanId);
   for (const d of disbs) {
-    accounting.deleteJournalEntriesBySource('disbursement', d.id);
+    accounting.reverseJournalEntriesBySource('disbursement', d.id, userId);
   }
   store.disbursements = store.disbursements.filter((d) => d.loan_id !== newLoanId);
 

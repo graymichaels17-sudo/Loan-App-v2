@@ -33,8 +33,8 @@ import {
   AuthError,
   sanitizeUser,
   getPermissions,
-  setPermissions,
   hasPermission,
+  setPermissions,
   loginUser,
   getTokenFromRequest,
   logoutToken,
@@ -56,6 +56,8 @@ import * as loans from './models/loans.js';
 import * as rollovers from './models/rollovers.js';
 import * as badDebts from './models/badDebts.js';
 import * as accounting from './models/accounting.js';
+import * as exchangeRates from './models/exchangeRates.js';
+import * as taxCodes from './models/taxCodes.js';
 import * as financials from './models/financials.js';
 import * as budgets from './models/budgets.js';
 import * as payroll from './models/payroll.js';
@@ -70,6 +72,7 @@ import { seedDemoFinancialData } from './models/demoSeed.js';
 import * as whatsapp from './whatsapp.js';
 import * as credit from './models/credit.js';
 import * as compliance from './models/compliance.js';
+import * as journalEvidence from './models/journalEvidence.js';
 
 export const apiRouter = Router();
 
@@ -77,6 +80,65 @@ function handleError(res: any, err: unknown) {
   const msg = err instanceof Error ? err.message : String(err);
   const status = err instanceof AuthError ? err.status : 400;
   res.status(status).json({ error: msg });
+}
+
+function submitManualJournalRequest(
+  input: accounting.JournalInput,
+  userId: number,
+  evidenceIds: number[] = []
+) {
+  const preview = accounting.preflightJournal(input);
+  if (!preview.valid) throw new Error(preview.errors.join('\n'));
+
+  const uniqueEvidenceIds = [...new Set(evidenceIds)];
+  const evidence = uniqueEvidenceIds.map((id) => {
+    const item = store.journal_evidence.find((row) => row.id === id);
+    if (!item || item.uploaded_by !== userId || item.journal_entry_id !== null || item.approval_request_id !== null) {
+      throw new Error('Each evidence file must be uploaded by you and not already attached.');
+    }
+    return item;
+  });
+
+  const draftId = nextId('journal_drafts');
+  const request = compliance.createApprovalRequest({
+    action: 'journal_entry',
+    entity_type: 'Journal Entry',
+    entity_id: draftId,
+    entity_ref: `GJ-${String(draftId).padStart(6, '0')}`,
+    amount: preview.base_debit_total,
+    summary: input.description.trim(),
+    requested_by: userId,
+    payload: {
+      kind: 'manual_journal',
+      entry_date: input.entry_date,
+      description: input.description.trim(),
+      reference: input.reference || null,
+      currency_code: input.currency_code || accounting.getBaseCurrencyCode(),
+      exchange_rate: input.exchange_rate ?? 1,
+      auto_reverse_date: input.auto_reverse_date || null,
+      fx_revaluation_currency: input.fx_revaluation_currency || null,
+      lines: input.lines.map((line) => ({
+        account: line.account,
+        debit: line.debit ?? 0,
+        credit: line.credit ?? 0,
+        memo: line.memo ?? null,
+        location: line.location ?? null,
+        cost_center_id: line.cost_center_id ?? null,
+        tax_code_id: line.tax_code_id ?? null,
+        dimensions: line.dimensions || {},
+      })),
+      evidence_ids: uniqueEvidenceIds,
+    },
+  });
+  for (const item of evidence) item.approval_request_id = request.id;
+  audit.logAudit({
+    user_id: userId,
+    module: 'Accounting',
+    action: 'JOURNAL_SUBMITTED',
+    entity_ref: request.entity_ref,
+    summary: `Submitted manual journal for approval: ${input.description.trim()}`,
+  });
+  return request;
 }
 
 function isSecureRequest(req: any): boolean {
@@ -664,9 +726,26 @@ apiRouter.post('/communications/whatsapp/test', requireAuth, requireAdmin, async
   }
 });
 
-apiRouter.put('/company', requireAuth, requireAdmin, (req, res) => {
+apiRouter.put('/company', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
   try {
-    settings.saveCompanyDetails(req.body || {});
+    const details = req.body || {};
+    const previousBaseCurrency = accounting.getBaseCurrencyCode();
+    const baseCurrency = String(details.base_currency_code || accounting.getBaseCurrencyCode()).trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(baseCurrency)) throw new Error('Functional currency must be a three-letter ISO code.');
+    if (baseCurrency !== accounting.getBaseCurrencyCode() && store.journal_entries.length > 0) {
+      throw new Error('Functional currency cannot be changed after GL journals exist; historical balances would no longer be comparable.');
+    }
+    settings.saveCompanyDetails({ ...details, base_currency_code: baseCurrency });
+    if (baseCurrency !== previousBaseCurrency) {
+      audit.logAudit({
+        user_id: req.user!.id,
+        module: 'Accounting',
+        action: 'FUNCTIONAL_CURRENCY_CHANGED',
+        entity_ref: baseCurrency,
+        summary: `Changed functional currency from ${previousBaseCurrency} to ${baseCurrency}.`,
+      });
+    }
+    persistStore();
     res.json(settings.getCompanyDetails());
   } catch (err) {
     handleError(res, err);
@@ -705,7 +784,77 @@ apiRouter.get('/compliance/overview', requireAuth, requirePermission('Audit', 'v
   const alerts = compliance.scanComplianceAlerts();
   res.json({
     alerts,
-    approval_requests: store.approval_requests.slice().sort((a, b) => b.id - a.id),
+    approval_requests: store.approval_requests
+      .slice()
+      .sort((a, b) => b.id - a.id)
+      .map((request) => {
+        const linkedJournal = store.journal_entries.find((entry) => entry.approval_request_id === request.id);
+        const reversalTarget = request.action === 'journal_reversal'
+          ? store.journal_entries.find((entry) => entry.id === Number(request.payload.entry_id))
+          : undefined;
+        const evidenceIds = Array.isArray(request.payload.evidence_ids) ? request.payload.evidence_ids : [];
+        const evidence = evidenceIds
+          .map(Number)
+          .map((id) => store.journal_evidence.find((item) =>
+            item.id === id && (
+              item.approval_request_id === request.id ||
+              (linkedJournal && item.journal_entry_id === linkedJournal.id)
+            )
+          ))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item))
+          .map((item) => ({
+            id: item.id,
+            filename: item.filename,
+            mime_type: item.mime_type,
+            size_bytes: item.size_bytes,
+          }));
+        const originalEntry = reversalTarget ? {
+          id: reversalTarget.id,
+          entry_date: reversalTarget.entry_date,
+          description: reversalTarget.description,
+          reference: reversalTarget.reference,
+          posting_group: reversalTarget.posting_group,
+          lines: store.journal_lines
+            .filter((line) => line.journal_entry_id === reversalTarget.id)
+            .map((line) => {
+              const account = store.accounts.find((item) => item.id === line.account_id);
+              const center = store.cost_centers.find((item) => item.id === line.cost_center_id);
+              return {
+                account: account ? `${account.code} - ${account.name}` : String(line.account_id),
+                location: line.location || reversalTarget.location || null,
+                cost_center_name: center?.name || null,
+                debit: line.debit,
+                credit: line.credit,
+                memo: line.memo,
+              };
+            }),
+          evidence: store.journal_evidence
+            .filter((item) => item.journal_entry_id === reversalTarget.id)
+            .map((item) => ({
+              id: item.id,
+              filename: item.filename,
+              mime_type: item.mime_type,
+              size_bytes: item.size_bytes,
+            })),
+        } : null;
+        const lines = Array.isArray(request.payload.lines)
+          ? request.payload.lines.map((line) => {
+              const account = store.accounts.find((item) => item.code === line.account);
+              const center = store.cost_centers.find((item) => item.id === Number(line.cost_center_id));
+              return {
+                ...line,
+                account_label: account ? `${account.code} - ${account.name}` : line.account,
+                cost_center_name: center?.name || null,
+              };
+            })
+          : request.payload.lines;
+        return {
+          ...request,
+          requested_by_name: store.users.find((user) => user.id === request.requested_by)?.username || `User ${request.requested_by}`,
+          payload: { ...request.payload, lines, original_entry: originalEntry },
+          evidence,
+        };
+      }),
     open_alert_count: alerts.filter((alert) => alert.status === 'Open').length,
     pending_approval_count: store.approval_requests.filter((request) => request.status === 'Pending').length,
   });
@@ -714,7 +863,7 @@ apiRouter.get('/compliance/overview', requireAuth, requirePermission('Audit', 'v
 apiRouter.post('/compliance/approval-requests', requireAuth, (req: AuthedRequest, res) => {
   try {
     const body = req.body || {};
-    const allowed = ['loan_approval', 'loan_disbursement', 'bad_debt_writeoff', 'journal_entry', 'application_conversion'];
+    const allowed = ['loan_approval', 'loan_disbursement', 'bad_debt_writeoff', 'journal_entry', 'journal_reversal', 'application_conversion'];
     if (!allowed.includes(String(body.action))) throw new Error('Invalid approval action.');
     const request = compliance.createApprovalRequest({
       action: body.action,
@@ -744,8 +893,71 @@ apiRouter.post('/compliance/approval-requests/:id/decide', requireAuth, requireP
   try {
     const decision = req.body?.decision === 'Rejected' ? 'Rejected' : req.body?.decision === 'Approved' ? 'Approved' : null;
     if (!decision) throw new Error("Decision must be 'Approved' or 'Rejected'.");
+    const pendingRequest = store.approval_requests.find((item) => item.id === Number(req.params.id));
+    if (!pendingRequest) throw new Error('Approval request not found.');
+    if (pendingRequest.status !== 'Pending') throw new Error('Approval request has already been decided.');
+
+    if (decision === 'Approved' && pendingRequest.action === 'journal_entry') {
+      if (pendingRequest.requested_by === req.user!.id) {
+        throw new Error('Maker-checker rule: the requester cannot approve their own action.');
+      }
+      const payload = pendingRequest.payload;
+      if (payload.kind !== 'manual_journal' || !Array.isArray(payload.lines)) {
+        throw new Error('Journal approval payload is invalid.');
+      }
+      const lines = payload.lines as accounting.JournalLineInput[];
+      const input: accounting.JournalInput = {
+        entry_date: String(payload.entry_date || ''),
+        description: String(payload.description || ''),
+        reference: payload.reference ? String(payload.reference) : null,
+        lines,
+        currency_code: payload.currency_code ? String(payload.currency_code) : accounting.getBaseCurrencyCode(),
+        exchange_rate: Number(payload.exchange_rate || 1),
+        auto_reverse_date: payload.auto_reverse_date ? String(payload.auto_reverse_date) : null,
+        fx_revaluation_currency: payload.fx_revaluation_currency ? String(payload.fx_revaluation_currency) : null,
+      };
+      const validation = accounting.preflightJournal(input);
+      if (!validation.valid) throw new Error(`Journal failed approval preflight: ${validation.errors.join('\n')}`);
+      const priorPosting = store.journal_entries.find((entry) => entry.approval_request_id === pendingRequest.id);
+      if (!priorPosting) {
+        const evidenceIds = Array.isArray(payload.evidence_ids) ? payload.evidence_ids.map(Number) : [];
+        const attachedEvidence = evidenceIds.map((id) => {
+          const item = store.journal_evidence.find((evidence) =>
+            evidence.id === id && evidence.approval_request_id === pendingRequest.id
+          );
+          if (!item) throw new Error('An attached journal evidence file is missing.');
+          return item;
+        });
+        const journalId = accounting.postApprovedManualJournal({
+          ...input,
+          created_by: pendingRequest.requested_by,
+          approved_by: req.user!.id,
+          approval_request_id: pendingRequest.id,
+        });
+        for (const item of attachedEvidence) {
+          item.journal_entry_id = journalId;
+          item.approval_request_id = null;
+        }
+      }
+    } else if (decision === 'Approved' && pendingRequest.action === 'journal_reversal') {
+      if (pendingRequest.requested_by === req.user!.id) {
+        throw new Error('Maker-checker rule: the requester cannot approve their own action.');
+      }
+      const payload = pendingRequest.payload;
+      const priorPosting = store.journal_entries.find((entry) => entry.approval_request_id === pendingRequest.id);
+      if (!priorPosting) {
+        accounting.reverseJournalEntry(Number(payload.entry_id), {
+          entry_date: String(payload.entry_date || todayIso()),
+          reason: String(payload.reason || ''),
+          created_by: pendingRequest.requested_by,
+          approved_by: req.user!.id,
+          approval_request_id: pendingRequest.id,
+        });
+      }
+    }
+
     const request = compliance.decideApprovalRequest(
-      Number(req.params.id),
+      pendingRequest.id,
       decision,
       req.user!.id,
       String(req.body?.notes || '')
@@ -2078,6 +2290,263 @@ apiRouter.get('/accounting/accounts', requireAuth, (_req, res) => {
   res.json(accounting.listAccounts());
 });
 
+apiRouter.get('/accounting/cost-centers', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  res.json(accounting.listCostCenters(req.query.active_only === 'true'));
+});
+
+apiRouter.get('/accounting/dimensions', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  res.json(store.dimensions
+    .filter((dimension) => req.query.active_only !== 'true' || dimension.active === 1)
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name)));
+});
+
+apiRouter.get('/accounting/periods', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json(accounting.listAccountingPeriods());
+});
+
+apiRouter.post('/accounting/periods', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const period = accounting.createAccountingPeriod({
+      name: String(req.body?.name || ''),
+      start_date: String(req.body?.start_date || ''),
+      end_date: String(req.body?.end_date || ''),
+    });
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'ACCOUNTING_PERIOD_CREATED',
+      entity_ref: period.name,
+      summary: `Created accounting period ${period.name} (${period.start_date} to ${period.end_date}).`,
+    });
+    persistStore();
+    res.status(201).json(period);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/periods/:id/close', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
+  try {
+    const period = accounting.setAccountingPeriodStatus(Number(req.params.id), 'Closed', req.user!.id);
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'ACCOUNTING_PERIOD_CLOSED',
+      entity_ref: period.name,
+      summary: `Closed accounting period ${period.name}.`,
+    });
+    persistStore();
+    res.json(period);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/periods/:id/reopen', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const period = accounting.setAccountingPeriodStatus(Number(req.params.id), 'Open', req.user!.id);
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'ACCOUNTING_PERIOD_REOPENED',
+      entity_ref: period.name,
+      summary: `Reopened accounting period ${period.name}.`,
+    });
+    persistStore();
+    res.json(period);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/accounting/exchange-rates', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json(exchangeRates.listExchangeRates());
+});
+
+apiRouter.post('/accounting/exchange-rates/lookup', requireAuth, requirePermission('Accounting', 'view'), async (req, res) => {
+  try {
+    const rate = await exchangeRates.lookupRbzRate(
+      String(req.body?.rate_date || ''),
+      accounting.getBaseCurrencyCode(),
+      String(req.body?.transaction_currency || '').trim().toUpperCase()
+    );
+    if (!rate.cached || rate.source !== 'Base currency') persistStore();
+    res.json(rate);
+  } catch (err) {
+    res.status(503).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/accounting/exchange-rates', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const rate = exchangeRates.saveRbzRate({
+      rate_date: String(req.body?.rate_date || ''),
+      base_currency: accounting.getBaseCurrencyCode(),
+      transaction_currency: String(req.body?.transaction_currency || ''),
+      rate: Number(req.body?.rate),
+      source: 'RBZ manual',
+      recorded_by: req.user!.id,
+    });
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'RBZ_RATE_RECORDED',
+      entity_ref: `${rate.rate_date}-${rate.transaction_currency}`,
+      summary: `Recorded RBZ rate ${rate.rate} ${rate.base_currency}/${rate.transaction_currency}.`,
+    });
+    persistStore();
+    res.status(201).json(rate);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/treasury/exchange-rates', requireAuth, requirePermission('Treasury', 'view'), (_req, res) => {
+  res.json({
+    base_currency: accounting.getBaseCurrencyCode(),
+    rates: exchangeRates.listExchangeRates(),
+  });
+});
+
+apiRouter.post('/treasury/exchange-rates/lookup', requireAuth, requirePermission('Treasury', 'view'), async (req, res) => {
+  try {
+    const rate = await exchangeRates.lookupRbzRate(
+      String(req.body?.rate_date || ''),
+      accounting.getBaseCurrencyCode(),
+      String(req.body?.transaction_currency || '').trim().toUpperCase()
+    );
+    if (!rate.cached || rate.source !== 'Base currency') persistStore();
+    res.json(rate);
+  } catch (err) {
+    res.status(503).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/treasury/exchange-rates', requireAuth, requirePermission('Treasury', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const rate = exchangeRates.saveRbzRate({
+      rate_date: String(req.body?.rate_date || ''),
+      base_currency: accounting.getBaseCurrencyCode(),
+      transaction_currency: String(req.body?.transaction_currency || ''),
+      rate: Number(req.body?.rate),
+      source: 'RBZ manual',
+      recorded_by: req.user!.id,
+    });
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Treasury',
+      action: 'RBZ_RATE_RECORDED',
+      entity_ref: `${rate.rate_date}-${rate.transaction_currency}`,
+      summary: `Recorded RBZ rate ${rate.rate} ${rate.base_currency}/${rate.transaction_currency}.`,
+    });
+    persistStore();
+    res.status(201).json(rate);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/accounting/tax-codes', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  res.json(taxCodes.listTaxCodes(req.query.include_inactive === 'true'));
+});
+
+apiRouter.post('/accounting/tax-codes', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const taxCode = taxCodes.createTaxCode({
+      code: String(req.body?.code || ''),
+      name: String(req.body?.name || ''),
+      rate_percent: Number(req.body?.rate_percent),
+      direction: String(req.body?.direction || ''),
+      tax_account_code: String(req.body?.tax_account_code || ''),
+    });
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'TAX_CODE_CREATED',
+      entity_ref: taxCode.code,
+      summary: `Created ${taxCode.direction} tax code ${taxCode.code} at ${taxCode.rate_percent}%.`,
+    });
+    persistStore();
+    res.status(201).json(taxCode);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.put('/accounting/tax-codes/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const taxCode = taxCodes.setTaxCodeStatus(Number(req.params.id), Boolean(req.body?.active));
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: taxCode.active ? 'TAX_CODE_ACTIVATED' : 'TAX_CODE_DEACTIVATED',
+      entity_ref: taxCode.code,
+      summary: `${taxCode.active ? 'Activated' : 'Deactivated'} tax code ${taxCode.code}.`,
+    });
+    persistStore();
+    res.json(taxCode);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/cost-centers', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const center = accounting.createCostCenter(String(req.body?.name || ''));
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'COST_CENTER_CREATED',
+      entity_ref: String(center.id),
+      summary: `Created cost center ${center.name}.`,
+    });
+    persistStore();
+    res.status(201).json(center);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.put('/accounting/cost-centers/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const updates: { name?: string; active?: boolean } = {};
+    if (req.body?.name !== undefined) updates.name = String(req.body.name);
+    if (req.body?.active !== undefined) updates.active = Boolean(req.body.active);
+    const center = accounting.updateCostCenter(Number(req.params.id), updates);
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'COST_CENTER_UPDATED',
+      entity_ref: String(center.id),
+      summary: `Updated cost center ${center.name}.`,
+    });
+    persistStore();
+    res.json(center);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.delete('/accounting/cost-centers/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const center = store.cost_centers.find((item) => item.id === Number(req.params.id));
+    if (!center) throw new Error('Cost center not found.');
+    accounting.deleteCostCenter(center.id);
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'COST_CENTER_DELETED',
+      entity_ref: String(center.id),
+      summary: `Deleted cost center ${center.name}.`,
+    });
+    persistStore();
+    res.json({ ok: true });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
 apiRouter.get('/accounting/accounts/next-code', requireAuth, (req, res) => {
   try {
     const type = accounting.ACCOUNT_TYPES.find((candidate) => candidate === String(req.query.type));
@@ -2098,29 +2567,112 @@ apiRouter.get('/accounting/accounts/:code/ledger', requireAuth, requirePermissio
   }
 });
 
-apiRouter.post('/accounting/accounts', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/accounting/accounts', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
   try {
     const b = req.body || {};
-    const id = accounting.createAccount(b.code, b.name, b.type, Boolean(b.is_control));
-    res.json(accounting.getAccount(id));
+    const id = accounting.createAccount(
+      b.code,
+      b.name,
+      b.type,
+      Boolean(b.is_control),
+      null,
+      b.fx_revaluation_treatment || 'exclude'
+    );
+    const account = accounting.getAccount(id);
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'GL_ACCOUNT_CREATED',
+      entity_ref: account?.code || String(id),
+      summary: `Created GL account ${account?.code || id} - ${account?.name || ''}.`,
+    });
+    persistStore();
+    res.status(201).json(account);
   } catch (err) {
     handleError(res, err);
   }
 });
 
-apiRouter.put('/accounting/accounts/:id', requireAuth, requireAdmin, (req, res) => {
+apiRouter.put('/accounting/accounts/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
   try {
     accounting.updateAccount(Number(req.params.id), req.body || {});
-    res.json(accounting.getAccount(Number(req.params.id)));
+    const account = accounting.getAccount(Number(req.params.id));
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'GL_ACCOUNT_UPDATED',
+      entity_ref: account?.code || String(req.params.id),
+      summary: `Updated GL account ${account?.code || String(req.params.id)}; FX treatment is ${account?.fx_revaluation_treatment || 'excluded'}.`,
+    });
+    persistStore();
+    res.json(account);
   } catch (err) {
     handleError(res, err);
   }
 });
 
-apiRouter.delete('/accounting/accounts/:id', requireAuth, requireAdmin, (req, res) => {
+apiRouter.delete('/accounting/accounts/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
   try {
+    const account = accounting.getAccount(Number(req.params.id));
     accounting.deleteAccount(Number(req.params.id));
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'GL_ACCOUNT_DELETED',
+      entity_ref: account?.code || String(req.params.id),
+      summary: `Deleted GL account ${account?.code || String(req.params.id)}.`,
+    });
+    persistStore();
     res.json({ ok: true });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/evidence', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const evidence = journalEvidence.uploadJournalEvidence({
+      filename: String(req.body?.filename || ''),
+      base64: String(req.body?.base64 || ''),
+      uploadedBy: req.user!.id,
+    });
+    persistStore();
+    res.status(201).json(evidence);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.delete('/accounting/evidence/:id', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    journalEvidence.deleteUnlinkedJournalEvidence(Number(req.params.id), req.user!.id);
+    persistStore();
+    res.json({ ok: true });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/accounting/evidence/:id', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    const { evidence, path: filePath } = journalEvidence.getJournalEvidenceFile(Number(req.params.id));
+    const request = evidence.approval_request_id === null
+      ? undefined
+      : store.approval_requests.find((item) => item.id === evidence.approval_request_id);
+    const canView = hasPermission(req.user, 'Accounting', 'view') ||
+      hasPermission(req.user, 'Audit', 'view') ||
+      hasPermission(req.user, 'Audit', 'approve');
+    const canViewPending = request?.requested_by === req.user!.id || canView;
+    if ((!evidence.journal_entry_id && !canViewPending && evidence.uploaded_by !== req.user!.id) ||
+      (evidence.journal_entry_id !== null && !canView)) {
+      res.status(403).json({ error: 'Permission denied: journal evidence.' });
+      return;
+    }
+    res.setHeader('Content-Type', evidence.mime_type);
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(evidence.filename)}`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(filePath);
   } catch (err) {
     handleError(res, err);
   }
@@ -2130,18 +2682,48 @@ apiRouter.post('/accounting/quick-posting', requireAuth, requirePermission('Acco
   try {
     const b = req.body || {};
     const amount = b._in_cents ? roundCents(b.amount) : toCents(b.amount);
-    const id = accounting.postManualEntry({
-      entry_date: b.entry_date,
-      description: b.description,
+    const lines = accounting.buildQuickJournalLines({
       account: b.account,
       amount,
       direction: b.direction,
       offset_account: b.offset_account || '1000',
-      reference: b.reference || null,
-      user_id: req.user!.id,
       location: b.location || null,
     });
-    res.json({ journal_id: id });
+    const request = submitManualJournalRequest({
+      entry_date: String(b.entry_date || ''),
+      description: String(b.description || ''),
+      reference: b.reference ? String(b.reference) : `QP-${Date.now().toString(36).toUpperCase()}`,
+      lines,
+    }, req.user!.id);
+    persistStore();
+    res.status(202).json({ pending_approval: true, approval_request: request });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/journal-entry/preview', requireAuth, requirePermission('Accounting', 'edit'), (req, res) => {
+  try {
+    const b = req.body || {};
+    const lines = (Array.isArray(b.lines) ? b.lines : []).map((line: any) => ({
+      account: line.account,
+      debit: b._in_cents ? roundCents(line.debit || 0) : toCents(line.debit || 0),
+      credit: b._in_cents ? roundCents(line.credit || 0) : toCents(line.credit || 0),
+      memo: line.memo || null,
+      location: line.location || null,
+      cost_center_id: line.cost_center_id ? Number(line.cost_center_id) : null,
+      tax_code_id: line.tax_code_id ? Number(line.tax_code_id) : null,
+      dimensions: line.dimensions && typeof line.dimensions === 'object' ? line.dimensions : {},
+    }));
+    res.json(accounting.preflightJournal({
+      entry_date: String(b.entry_date || ''),
+      description: String(b.description || ''),
+      reference: b.reference ? String(b.reference) : null,
+      lines,
+      currency_code: b.currency_code ? String(b.currency_code) : accounting.getBaseCurrencyCode(),
+      exchange_rate: b.exchange_rate == null ? 1 : Number(b.exchange_rate),
+      auto_reverse_date: b.auto_reverse_date ? String(b.auto_reverse_date) : null,
+    }));
   } catch (err) {
     handleError(res, err);
   }
@@ -2155,23 +2737,207 @@ apiRouter.post('/accounting/journal-entry', requireAuth, requirePermission('Acco
       debit: b._in_cents ? roundCents(l.debit || 0) : toCents(l.debit || 0),
       credit: b._in_cents ? roundCents(l.credit || 0) : toCents(l.credit || 0),
       memo: l.memo || null,
+      location: l.location || null,
+      cost_center_id: l.cost_center_id ? Number(l.cost_center_id) : null,
+      tax_code_id: l.tax_code_id ? Number(l.tax_code_id) : null,
+      dimensions: l.dimensions && typeof l.dimensions === 'object' ? l.dimensions : {},
     }));
-    const id = accounting.postManualJournal({
+    const request = submitManualJournalRequest({
       entry_date: b.entry_date,
       description: b.description,
       lines,
       reference: b.reference || null,
-      user_id: req.user!.id,
-      location: b.location || null,
+      currency_code: b.currency_code ? String(b.currency_code) : accounting.getBaseCurrencyCode(),
+      exchange_rate: b.exchange_rate == null ? 1 : Number(b.exchange_rate),
+      auto_reverse_date: b.auto_reverse_date ? String(b.auto_reverse_date) : null,
+    }, req.user!.id, Array.isArray(b.evidence_ids) ? b.evidence_ids.map(Number) : []);
+    persistStore();
+    res.status(202).json({ pending_approval: true, approval_request: request });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/journal-batch', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+  if (entries.length < 1 || entries.length > 100) {
+    res.status(400).json({ error: 'Import batch must contain between 1 and 100 journals.' });
+    return;
+  }
+  try {
+    const prepared = entries.map((entry: any, index: number) => {
+      const lines = (Array.isArray(entry.lines) ? entry.lines : []).map((line: any) => ({
+        account: line.account,
+        debit: toCents(line.debit || 0),
+        credit: toCents(line.credit || 0),
+        memo: line.memo || null,
+        location: line.location || null,
+        cost_center_id: line.cost_center_id ? Number(line.cost_center_id) : null,
+        tax_code_id: line.tax_code_id ? Number(line.tax_code_id) : null,
+        dimensions: line.dimensions && typeof line.dimensions === 'object' ? line.dimensions : {},
+      }));
+      const journal: accounting.JournalInput = {
+        entry_date: String(entry.entry_date || ''),
+        description: String(entry.description || ''),
+        reference: entry.reference ? String(entry.reference) : null,
+        lines,
+        currency_code: entry.currency_code ? String(entry.currency_code) : accounting.getBaseCurrencyCode(),
+        exchange_rate: entry.exchange_rate == null ? 1 : Number(entry.exchange_rate),
+        auto_reverse_date: entry.auto_reverse_date ? String(entry.auto_reverse_date) : null,
+      };
+      const preview = accounting.preflightJournal(journal);
+      if (!preview.valid) {
+        throw new Error(`Imported journal ${index + 1} (${journal.reference || journal.entry_date}): ${preview.errors.join(' ')}`);
+      }
+      return journal;
+    });
+
+    const requestSnapshot = store.approval_requests.slice();
+    const evidenceSnapshot = store.journal_evidence.map((item) => ({ ...item }));
+    const auditSnapshot = store.audit_logs.slice();
+    const countersSnapshot = { ...store.counters };
+    try {
+      const requests = prepared.map((journal) => submitManualJournalRequest(journal, req.user!.id));
+      persistStore();
+      res.status(202).json({ pending_approval: true, count: requests.length, approval_requests: requests });
+    } catch (error) {
+      store.approval_requests.splice(0, store.approval_requests.length, ...requestSnapshot);
+      store.journal_evidence.splice(0, store.journal_evidence.length, ...evidenceSnapshot);
+      store.audit_logs.splice(0, store.audit_logs.length, ...auditSnapshot);
+      store.counters = countersSnapshot;
+      throw error;
+    }
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+async function ensureFxRevaluationRates(asOfDate: string) {
+  const currencies = accounting.listForeignCurrencyExposureCurrencies(asOfDate);
+  let fetched = false;
+  for (const currency of currencies) {
+    const rate = await exchangeRates.lookupRbzRate(asOfDate, accounting.getBaseCurrencyCode(), currency);
+    if (!rate.cached) fetched = true;
+  }
+  if (fetched) persistStore();
+}
+
+apiRouter.post('/accounting/fx-revaluation/preview', requireAuth, requirePermission('Accounting', 'edit'), async (req, res) => {
+  try {
+    const asOfDate = String(req.body?.as_of_date || '');
+    try {
+      await ensureFxRevaluationRates(asOfDate);
+    } catch (error) {
+      res.status(503).json({ error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    res.json(accounting.previewFxRevaluation({
+      as_of_date: asOfDate,
+      pnl_offset_account: String(req.body?.pnl_offset_account || ''),
+      fctr_offset_account: String(req.body?.fctr_offset_account || ''),
+    }));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/fx-revaluation', requireAuth, requirePermission('Accounting', 'edit'), async (req: AuthedRequest, res) => {
+  const asOfDate = String(req.body?.as_of_date || '');
+  try {
+    try {
+      await ensureFxRevaluationRates(asOfDate);
+    } catch (error) {
+      res.status(503).json({ error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    const preview = accounting.previewFxRevaluation({
+      as_of_date: asOfDate,
+      pnl_offset_account: String(req.body?.pnl_offset_account || ''),
+      fctr_offset_account: String(req.body?.fctr_offset_account || ''),
+    });
+    if (preview.errors.length) throw new Error(preview.errors.join('\n'));
+    if (preview.entries.length === 0) throw new Error('No FX revaluation adjustments are required.');
+    for (const item of preview.entries) {
+      if (store.approval_requests.some((request) =>
+        request.action === 'journal_entry' &&
+        request.status === 'Pending' &&
+        request.payload.kind === 'manual_journal' &&
+        request.payload.entry_date === asOfDate &&
+        request.payload.fx_revaluation_currency === item.currency
+      )) {
+        throw new Error(`An FX revaluation for ${item.currency} on ${asOfDate} is already pending approval.`);
+      }
+    }
+
+    const requestSnapshot = store.approval_requests.slice();
+    const auditSnapshot = store.audit_logs.slice();
+    const countersSnapshot = { ...store.counters };
+    try {
+      const requests = preview.entries.map((item) => submitManualJournalRequest({
+        entry_date: asOfDate,
+        description: `Month-end FX revaluation - ${item.currency} as at ${asOfDate}`,
+        reference: `FXREVAL-${item.currency}-${asOfDate}`,
+        currency_code: preview.base_currency,
+        exchange_rate: 1,
+        fx_revaluation_currency: item.currency,
+        lines: item.lines,
+      }, req.user!.id));
+      persistStore();
+      res.status(202).json({ pending_approval: true, count: requests.length, approval_requests: requests });
+    } catch (error) {
+      store.approval_requests.splice(0, store.approval_requests.length, ...requestSnapshot);
+      store.audit_logs.splice(0, store.audit_logs.length, ...auditSnapshot);
+      store.counters = countersSnapshot;
+      throw error;
+    }
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/accounting/journal-entries/:id/reverse', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const entryId = Number(req.params.id);
+    const entry = store.journal_entries.find((item) => item.id === entryId);
+    if (!entry) throw new Error('Journal entry not found.');
+    if (store.journal_entries.some((item) => item.reversal_of_id === entryId)) {
+      throw new Error('This journal entry has already been reversed.');
+    }
+    if (store.approval_requests.some((item) =>
+      item.action === 'journal_reversal' &&
+      item.entity_id === entryId &&
+      item.status === 'Pending'
+    )) {
+      throw new Error('A reversal request for this journal entry is already pending approval.');
+    }
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) throw new Error('Reversal reason is required.');
+    const request = compliance.createApprovalRequest({
+      action: 'journal_reversal',
+      entity_type: 'Journal Reversal',
+      entity_id: entryId,
+      entity_ref: `JE-${entryId}`,
+      amount: store.journal_lines
+        .filter((line) => line.journal_entry_id === entryId)
+        .reduce((sum, line) => sum + line.debit, 0),
+      summary: `Reverse JE-${entryId}: ${reason}`,
+      requested_by: req.user!.id,
+      payload: {
+        kind: 'journal_reversal',
+        entry_id: entryId,
+        entry_date: String(req.body?.entry_date || todayIso()),
+        reason,
+      },
     });
     audit.logAudit({
       user_id: req.user!.id,
       module: 'Accounting',
-      action: 'MANUAL_JOURNAL',
-      entity_ref: `JE-${id}`,
-      summary: `Posted manual journal entry: ${b.description}`,
+      action: 'REVERSAL_SUBMITTED',
+      entity_ref: `JE-${entryId}`,
+      summary: `Requested approval to reverse JE-${entryId}: ${reason}`,
     });
-    res.json({ journal_id: id });
+    persistStore();
+    res.status(202).json({ pending_approval: true, approval_request: request });
   } catch (err) {
     handleError(res, err);
   }

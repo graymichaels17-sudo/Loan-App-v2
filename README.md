@@ -48,6 +48,21 @@ Two simplifying design choices to be aware of:
 - Fees are recognized on a **cash basis** (posted to the ledger when marked "Paid", not the moment they're charged).
 - When a loan is **rolled over**, any unpaid interest on the old loan is cleared from the sub-ledger without a matching income entry (effectively forgiven at rollover). Add a manual fee/journal entry if your policy is to keep charging it.
 
+### Manual journal controls
+
+- Manual journals are entered as balanced, line-level entries and can be previewed before submission.
+- The compact grid exposes branch/location and cost-center selectors. Department, project, product, and line memo values remain supported for imports but are omitted from the grid and the simplified CSV template.
+- Preview Posting shows transaction/reporting-currency debit and credit impact, tax splits, dimensions, and pre-flight warnings. Tax codes are configured in **Settings → Tax Codes** with an approved rate, input/output direction, and non-control GL account. Journal amounts are tax-inclusive; the tax portion is split to that account.
+- Control accounts are restricted to application-generated posting groups. Manual journals and quick entries are submitted for independent approval by a different user.
+- Posted entries are retained in the ledger. Manual reversal requests need independent approval; reversals link to the original instead of deleting it.
+- Optional journal evidence can be attached through the file picker or drag-and-drop. PDF, PNG, JPEG, TXT, and CSV files are limited to 5 MB each, stored under the local `data/journal-evidence/` directory, excluded from version control, and downloaded through authenticated routes.
+- The functional/reporting currency is selected from a currency list in **Settings → Company Profile** before the first GL posting; it cannot be changed after journals exist. Foreign-currency journals retain transaction-currency and reporting-currency amounts, with the exchange rate expressed as reporting currency per one transaction-currency unit.
+- A new journal defaults to today's posting date and a generated reference. Set the date for each transaction; the date, reference, and narration are shared by all lines in that journal.
+- The journal CSV template is available from **Accounting → Journal Entry**. `journal_key` groups rows into a transaction; each group must share its date, narration, reference, currency, rate, and auto-reversal date. Every group is preflighted before the complete import batch is submitted.
+- Daily exchange rates are managed in **Treasury → FX Rates**. Fetch a rate from the RBZ portal for a selected date/currency; if the portal blocks automated access or does not provide a verifiable rate, verify and record the published rate manually. Foreign-currency journal transactions use the stored rate for their selected posting date; the application does not guess or silently reuse a different date's rate.
+- Accounting periods are created and closed in **Settings → Accounting Periods**. Journals dated inside a closed period are blocked.
+- Month-end FX revaluation is available in **Accounting → FX Revaluation**. Mark eligible GL accounts as **P&L** for monetary-item gains/losses or **FCTR/OCI** for qualifying foreign-operation translation, and select separate offset accounts. Revaluation journals go through independent approval. This account-balance revaluation does not replace a complete IAS 21 foreign-operation translation.
+
 ## Repayment allocation order
 
 Penalty → Interest → Principal, oldest installment first. Any leftover after the whole schedule is cleared goes toward an unpaid admin fee if one exists.
