@@ -470,31 +470,45 @@ export function accrueLeaveForPeriod(payrollPeriodId: number, employees?: Employ
   }
 }
 
-export function leaveBalanceAsOf(employeeId: number, leaveTypeId: number, asOfDate: string): number {
+export function leaveBreakdownAsOf(employeeId: number, leaveTypeId: number, asOfDate: string) {
   const { opening_balance, as_of_date } = getOpeningBalance(employeeId, leaveTypeId);
   const anchor = as_of_date || '0000-01-01';
 
-  const accrued = store.leave_accruals
-    .filter(
-      (la) =>
-        la.employee_id === employeeId &&
-        la.leave_type_id === leaveTypeId &&
-        la.accrual_date > anchor &&
-        la.accrual_date <= asOfDate
-    )
-    .reduce((s, x) => s + x.amount, 0);
+  const accrued = round2(
+    store.leave_accruals
+      .filter(
+        (la) =>
+          la.employee_id === employeeId &&
+          la.leave_type_id === leaveTypeId &&
+          la.accrual_date > anchor &&
+          la.accrual_date <= asOfDate
+      )
+      .reduce((s, x) => s + x.amount, 0)
+  );
 
-  const taken = store.leave_days_taken
-    .filter(
-      (lt) =>
-        lt.employee_id === employeeId &&
-        lt.leave_type_id === leaveTypeId &&
-        lt.date_from > anchor &&
-        lt.date_to <= asOfDate
-    )
-    .reduce((s, x) => s + x.days, 0);
+  const taken = round2(
+    store.leave_days_taken
+      .filter(
+        (lt) =>
+          lt.employee_id === employeeId &&
+          lt.leave_type_id === leaveTypeId &&
+          lt.date_from > anchor &&
+          lt.date_to <= asOfDate
+      )
+      .reduce((s, x) => s + x.days, 0)
+  );
 
-  return round2(opening_balance + accrued - taken);
+  return {
+    opening_balance: round2(opening_balance),
+    as_of_date,
+    accrued_days: accrued,
+    taken_days: taken,
+    current_balance: round2(opening_balance + accrued - taken),
+  };
+}
+
+export function leaveBalanceAsOf(employeeId: number, leaveTypeId: number, asOfDate: string): number {
+  return leaveBreakdownAsOf(employeeId, leaveTypeId, asOfDate).current_balance;
 }
 
 function addDaysIso(dateStr: string, days: number): string {

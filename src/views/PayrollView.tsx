@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Play, Send, DollarSign, Printer, Download, Trash2, Edit2, FileText } from 'lucide-react';
-import { apiFetch, centsToInput, downloadCsv, fmtMoney, printPdfReport, todayStr } from '../lib/api';
+import { Plus, Play, Send, DollarSign, FileDown, Printer, Trash2, Edit2, FileText } from 'lucide-react';
+import { apiFetch, centsToInput, fmtMoney, todayStr } from '../lib/api';
+import { printWithTitle } from '../lib/api';
+import { exportToPdf } from '../lib/pdfExport';
 import {
   DataTable,
   inputCls,
@@ -10,46 +12,6 @@ import {
   StatusBadge,
   TabBar,
 } from '../components/ui/Common';
-
-function payslipExportRows(detail: any): string[][] {
-  const employee = detail.employee || {};
-  const period = detail.period || {};
-  const rows: string[][] = [
-    ['Employee', `${employee.first_name || ''} ${employee.last_name || ''} (${employee.employee_no || ''})`.trim(), ''],
-    ['Department', employee.department || '-', ''],
-    ['Pay Period', period.period_label || '', ''],
-    ['Pay Date', period.pay_date || '', ''],
-  ];
-  for (const line of detail.lines.filter((item: any) => item.line_type === 'Earning')) {
-    rows.push(['Earning', line.label, fmtMoney(line.amount)]);
-  }
-  rows.push(['Gross Pay', '', fmtMoney(detail.payslip.gross_pay)]);
-  for (const line of detail.lines.filter((item: any) => item.line_type === 'Deduction')) {
-    rows.push(['Deduction', line.label, fmtMoney(line.amount)]);
-  }
-  rows.push(['Net Pay', '', fmtMoney(detail.payslip.net_pay)]);
-  for (const leave of detail.leave_summary || []) {
-    rows.push([
-      'Leave Balance',
-      `${leave.leave_type_name}: opening ${leave.opening_balance}, accrued ${leave.accrued}, taken ${leave.taken}`,
-      String(leave.closing_balance),
-    ]);
-  }
-  return rows;
-}
-
-function payslipExportDetails(detail: any): Array<[string, unknown]> {
-  const employee = detail.employee || {};
-  const period = detail.period || {};
-  return [
-    ['Employee', `${employee.first_name || ''} ${employee.last_name || ''}`.trim()],
-    ['Employee number', employee.employee_no],
-    ['Department', employee.department || '—'],
-    ['Pay period', period.period_label],
-    ['Pay date', period.pay_date],
-    ['National ID / TIN', [employee.national_id, employee.tin].filter(Boolean).join(' / ') || '—'],
-  ];
-}
 
 export function PayrollView({
   company,
@@ -120,6 +82,23 @@ export function PayrollView({
     notes: '',
   });
   const [obForm, setObForm] = useState({ employee_id: '', leave_type_id: '', opening_balance: '0', as_of_date: today });
+  const [leaveSubTab, setLeaveSubTab] = useState<'apply' | 'history' | 'opening' | 'settings'>('apply');
+  const [leaveEmpFilter, setLeaveEmpFilter] = useState('');
+  const [newLeaveType, setNewLeaveType] = useState({ name: '', accrual_days_per_month: '0' });
+
+  const calcWorkingDays = (fromStr: string, toStr: string): string => {
+    if (!fromStr || !toStr || toStr < fromStr) return '1';
+    const start = new Date(`${fromStr}T00:00:00Z`);
+    const end = new Date(`${toStr}T00:00:00Z`);
+    let count = 0;
+    const cur = new Date(start);
+    while (cur <= end && count < 366) {
+      const day = cur.getUTCDay();
+      if (day !== 0 && day !== 6) count++;
+      cur.setUTCDate(cur.getUTCDate() + 1);
+    }
+    return String(Math.max(0.5, count || 1));
+  };
 
   // Reports
   const [payeSched, setPayeSched] = useState<any[]>([]);
@@ -518,61 +497,264 @@ export function PayrollView({
       )}
 
       {/* LEAVE MANAGEMENT */}
-      {tab === 'leave' && (
+      {tab === 'leave' && (() => {
+        const activeEmps = employees.filter((emp) => emp.active === 1 || emp.status === 'Active');
+        const selectedBal = leaveSummary.find(
+          (s) =>
+            String(s.employee_id) === String(leaveForm.employee_id) &&
+            String(s.leave_type_id) === String(leaveForm.leave_type_id)
+        );
+        const requestedDays = Number(leaveForm.days || 0);
+        const filteredSummary = leaveEmpFilter
+          ? leaveSummary.filter((s) => String(s.employee_id) === leaveEmpFilter)
+          : leaveSummary;
+        const filteredTaken = leaveEmpFilter
+          ? leaveTaken.filter((t) => String(t.employee_id) === leaveEmpFilter)
+          : leaveTaken;
+
+        return (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="no-print">
+            <TabBar
+              active={leaveSubTab}
+              onChange={(id) => setLeaveSubTab(id as any)}
+              tabs={[
+                { id: 'apply', label: 'Leave Application' },
+                { id: 'history', label: 'Balances & History' },
+                { id: 'opening', label: 'Opening Balances' },
+                { id: 'settings', label: 'Leave Settings' },
+              ]}
+            />
+          </div>
+
+          {leaveSubTab === 'apply' && (
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (!leaveForm.employee_id) {
+                  onToast('error', 'Please select an employee.');
+                  return;
+                }
+                if (leaveForm.date_to < leaveForm.date_from) {
+                  onToast('error', 'End date cannot be earlier than start date.');
+                  return;
+                }
                 try {
                   await apiFetch('/api/payroll/leave/taken', { method: 'POST', json: leaveForm });
-                  onToast('success', 'Leave recorded.');
+                  onToast('success', 'Leave application recorded.');
+                  setLeaveForm((f) => ({ ...f, notes: '', days: calcWorkingDays(f.date_from, f.date_to) }));
                   loadLeaveData();
                 } catch (err) {
                   onToast('error', err instanceof Error ? err.message : 'Failed.');
                 }
               }}
-              className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-3"
+              className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-5 space-y-4 max-w-3xl"
             >
-              <h3 className="text-sm font-bold text-blue-600 dark:text-[#60A5FA]">Record Leave Taken</h3>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-blue-600 dark:text-[#60A5FA]">Leave Application</h3>
+                  <p className="text-xs text-slate-500 dark:text-[#8DA6C4]">Select an employee, leave type, and dates to apply or record leave.</p>
+                </div>
+                {activeEmps.length === 0 && (
+                  <span className="text-[11px] text-amber-600 dark:text-amber-400">No active employees found</span>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className={labelCls}>Employee</label>
-                  <select required value={leaveForm.employee_id} onChange={(e) => setLeaveForm({ ...leaveForm, employee_id: e.target.value })} className={inputCls}>
-                    <option value="">-- Select --</option>
-                    {employees.filter((e) => e.status === 'Active').map((e) => (
-                      <option key={e.id} value={e.id}>{e.employee_no} - {e.first_name} {e.last_name}</option>
+                  <select
+                    required
+                    value={leaveForm.employee_id}
+                    onChange={(e) => setLeaveForm({ ...leaveForm, employee_id: e.target.value })}
+                    className={inputCls}
+                  >
+                    <option value="">-- Select Employee --</option>
+                    {activeEmps.map((emp) => (
+                      <option key={emp.id} value={String(emp.id)}>
+                        {emp.employee_no} - {emp.first_name} {emp.last_name}
+                      </option>
                     ))}
                   </select>
                 </div>
                 <div>
                   <label className={labelCls}>Leave Type</label>
-                  <select value={leaveForm.leave_type_id} onChange={(e) => setLeaveForm({ ...leaveForm, leave_type_id: e.target.value })} className={inputCls}>
+                  <select
+                    value={leaveForm.leave_type_id}
+                    onChange={(e) => setLeaveForm({ ...leaveForm, leave_type_id: e.target.value })}
+                    className={inputCls}
+                  >
                     {leaveTypes.map((lt) => (
-                      <option key={lt.id} value={lt.id}>{lt.name} ({lt.accrual_days_per_month}/mo)</option>
+                      <option key={lt.id} value={String(lt.id)}>
+                        {lt.name} ({lt.accrual_days_per_month}/mo)
+                      </option>
                     ))}
                   </select>
                 </div>
                 <div>
                   <label className={labelCls}>From</label>
-                  <input type="date" value={leaveForm.date_from} onChange={(e) => setLeaveForm({ ...leaveForm, date_from: e.target.value })} className={inputCls} />
+                  <input
+                    type="date"
+                    value={leaveForm.date_from}
+                    onChange={(e) => {
+                      const nextFrom = e.target.value;
+                      const nextTo = leaveForm.date_to < nextFrom ? nextFrom : leaveForm.date_to;
+                      setLeaveForm({
+                        ...leaveForm,
+                        date_from: nextFrom,
+                        date_to: nextTo,
+                        days: calcWorkingDays(nextFrom, nextTo),
+                      });
+                    }}
+                    className={inputCls}
+                  />
                 </div>
                 <div>
                   <label className={labelCls}>To</label>
-                  <input type="date" value={leaveForm.date_to} onChange={(e) => setLeaveForm({ ...leaveForm, date_to: e.target.value })} className={inputCls} />
+                  <input
+                    type="date"
+                    value={leaveForm.date_to}
+                    min={leaveForm.date_from}
+                    onChange={(e) => {
+                      const nextTo = e.target.value;
+                      setLeaveForm({
+                        ...leaveForm,
+                        date_to: nextTo,
+                        days: calcWorkingDays(leaveForm.date_from, nextTo),
+                      });
+                    }}
+                    className={inputCls}
+                  />
                 </div>
                 <div>
-                  <label className={labelCls}>Working Days</label>
-                  <input type="number" step="0.5" min="0.5" value={leaveForm.days} onChange={(e) => setLeaveForm({ ...leaveForm, days: e.target.value })} className={inputCls} />
+                  <label className={labelCls}>Working Days (auto Mon-Fri)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    value={leaveForm.days}
+                    onChange={(e) => setLeaveForm({ ...leaveForm, days: e.target.value })}
+                    className={inputCls}
+                  />
                 </div>
                 <div>
-                  <label className={labelCls}>Notes</label>
-                  <input value={leaveForm.notes} onChange={(e) => setLeaveForm({ ...leaveForm, notes: e.target.value })} className={inputCls} />
+                  <label className={labelCls}>Notes / Reason</label>
+                  <input
+                    value={leaveForm.notes}
+                    placeholder="Optional reason or handover note"
+                    onChange={(e) => setLeaveForm({ ...leaveForm, notes: e.target.value })}
+                    className={inputCls}
+                  />
                 </div>
               </div>
-              <button type="submit" className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white">Record Leave</button>
-            </form>
 
+              {selectedBal && (
+                <div className="rounded-lg px-3 py-2 text-xs bg-slate-50 dark:bg-[#09131F] border border-slate-200 dark:border-[#1E3552] flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-[#CBD5E1]">
+                    Available ({selectedBal.leave_type}):{' '}
+                    <strong className={selectedBal.current_balance < requestedDays ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-[#4ADE80]'}>
+                      {selectedBal.current_balance} days
+                    </strong>{' '}
+                    <span className="text-slate-400">(Open {selectedBal.opening_balance} + Accr {selectedBal.accrued_days ?? 0} - Taken {selectedBal.taken_days ?? 0})</span>
+                  </span>
+                  {selectedBal.current_balance < requestedDays && (
+                    <span className="font-semibold text-rose-600 dark:text-rose-400">
+                      Exceeds available balance by {(requestedDays - selectedBal.current_balance).toFixed(2)}d
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button type="submit" className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white">
+                  Submit Leave Application
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeaveSubTab('history')}
+                  className="px-3 py-2 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
+                >
+                  View Balances &amp; History
+                </button>
+              </div>
+            </form>
+          )}
+
+          {leaveSubTab === 'history' && (
+            <div className="space-y-4">
+              <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 no-print">
+                <span className="text-xs font-semibold text-slate-600 dark:text-[#8DA6C4]">
+                  Filter Leave Balances &amp; History by Employee
+                </span>
+                <select
+                  value={leaveEmpFilter}
+                  onChange={(e) => setLeaveEmpFilter(e.target.value)}
+                  className={`${inputCls} max-w-xs`}
+                >
+                  <option value="">All Active Employees ({activeEmps.length})</option>
+                  {activeEmps.map((emp) => (
+                    <option key={emp.id} value={String(emp.id)}>
+                      {emp.employee_no} - {emp.first_name} {emp.last_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <DataTable<any>
+                rowKey={(r) => `${r.employee_id}-${r.leave_type_id}`}
+                rows={filteredSummary}
+                exportName="leave_balances"
+                enablePrint
+                columns={[
+                  { key: 'employee_no', label: 'Emp #' },
+                  { key: 'employee_name', label: 'Employee' },
+                  { key: 'leave_type', label: 'Leave Type' },
+                  { key: 'opening_balance', label: 'Opening', align: 'right' },
+                  { key: 'accrued_days', label: '+ Accrued', align: 'right' },
+                  { key: 'taken_days', label: '- Taken', align: 'right' },
+                  { key: 'as_of_date', label: 'Anchor Date' },
+                  {
+                    key: 'current_balance',
+                    label: 'Current Balance (days)',
+                    align: 'right',
+                    render: (r) => (
+                      <span className={`font-bold ${Number(r.current_balance) < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-blue-600 dark:text-[#60A5FA]'}`}>
+                        {r.current_balance}
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+
+              <DataTable<any>
+                rowKey={(r) => r.id}
+                rows={filteredTaken}
+                exportName="leave_history"
+                enablePrint
+                columns={[
+                  { key: 'employee_no', label: 'Emp #' },
+                  { key: 'employee_name', label: 'Employee' },
+                  { key: 'leave_type_name', label: 'Leave Type' },
+                  { key: 'date_from', label: 'From' },
+                  { key: 'date_to', label: 'To' },
+                  { key: 'days', label: 'Days', align: 'right' },
+                  { key: 'notes', label: 'Notes' },
+                ]}
+                renderActions={(r) => (
+                  <button
+                    onClick={async () => {
+                      await apiFetch(`/api/payroll/leave/taken/${r.id}`, { method: 'DELETE' });
+                      loadLeaveData();
+                    }}
+                    className="p-1.5 rounded bg-rose-50 dark:bg-[#3E181E] text-rose-600 dark:text-[#F87171] hover:bg-rose-100 dark:hover:bg-[#55222B]"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              />
+            </div>
+          )}
+
+          {leaveSubTab === 'opening' && (
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
@@ -584,24 +766,38 @@ export function PayrollView({
                   onToast('error', err instanceof Error ? err.message : 'Failed.');
                 }
               }}
-              className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-3"
+              className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-5 space-y-4 max-w-3xl"
             >
-              <h3 className="text-sm font-bold text-amber-600 dark:text-[#FBBF24]">Set Employee Opening Leave Balance</h3>
-              <div className="grid grid-cols-2 gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-amber-600 dark:text-[#FBBF24]">Set Employee Opening Leave Balance</h3>
+                <p className="text-xs text-slate-500 dark:text-[#8DA6C4]">Initialize or reset an employee's leave balance as of a specific anchor date.</p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className={labelCls}>Employee</label>
-                  <select required value={obForm.employee_id} onChange={(e) => setObForm({ ...obForm, employee_id: e.target.value })} className={inputCls}>
-                    <option value="">-- Select --</option>
-                    {employees.filter((e) => e.status === 'Active').map((e) => (
-                      <option key={e.id} value={e.id}>{e.employee_no} - {e.first_name} {e.last_name}</option>
+                  <select
+                    required
+                    value={obForm.employee_id}
+                    onChange={(e) => setObForm({ ...obForm, employee_id: e.target.value })}
+                    className={inputCls}
+                  >
+                    <option value="">-- Select Employee --</option>
+                    {activeEmps.map((emp) => (
+                      <option key={emp.id} value={String(emp.id)}>
+                        {emp.employee_no} - {emp.first_name} {emp.last_name}
+                      </option>
                     ))}
                   </select>
                 </div>
                 <div>
                   <label className={labelCls}>Leave Type</label>
-                  <select value={obForm.leave_type_id} onChange={(e) => setObForm({ ...obForm, leave_type_id: e.target.value })} className={inputCls}>
+                  <select
+                    value={obForm.leave_type_id}
+                    onChange={(e) => setObForm({ ...obForm, leave_type_id: e.target.value })}
+                    className={inputCls}
+                  >
                     {leaveTypes.map((lt) => (
-                      <option key={lt.id} value={lt.id}>{lt.name}</option>
+                      <option key={lt.id} value={String(lt.id)}>{lt.name}</option>
                     ))}
                   </select>
                 </div>
@@ -616,48 +812,126 @@ export function PayrollView({
               </div>
               <button type="submit" className="px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white">Save Opening Balance</button>
             </form>
-          </div>
+          )}
 
-          <DataTable<any>
-            rowKey={(r) => `${r.employee_id}-${r.leave_type_id}`}
-            rows={leaveSummary}
-            exportName="leave_balances"
-            columns={[
-              { key: 'employee_no', label: 'Emp #' },
-              { key: 'employee_name', label: 'Employee' },
-              { key: 'leave_type', label: 'Leave Type' },
-              { key: 'opening_balance', label: 'Opening', align: 'right' },
-              { key: 'as_of_date', label: 'Anchor Date' },
-              { key: 'current_balance', label: 'Current Balance (days)', align: 'right', render: (r) => <span className="font-bold text-blue-600 dark:text-[#60A5FA]">{r.current_balance}</span> },
-            ]}
-          />
-
-          <DataTable<any>
-            rowKey={(r) => r.id}
-            rows={leaveTaken}
-            columns={[
-              { key: 'employee_no', label: 'Emp #' },
-              { key: 'employee_name', label: 'Employee' },
-              { key: 'leave_type_name', label: 'Leave Type' },
-              { key: 'date_from', label: 'From' },
-              { key: 'date_to', label: 'To' },
-              { key: 'days', label: 'Days', align: 'right' },
-              { key: 'notes', label: 'Notes' },
-            ]}
-            renderActions={(r) => (
-              <button
-                onClick={async () => {
-                  await apiFetch(`/api/payroll/leave/taken/${r.id}`, { method: 'DELETE' });
-                  loadLeaveData();
+          {leaveSubTab === 'settings' && (
+            <div className="space-y-4">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    const res = await apiFetch<{ leave_types: any[] }>('/api/payroll/leave/types', {
+                      method: 'POST',
+                      json: {
+                        name: newLeaveType.name,
+                        accrual_days_per_month: Number(newLeaveType.accrual_days_per_month || 0),
+                      },
+                    });
+                    setLeaveTypes(res.leave_types || []);
+                    setNewLeaveType({ name: '', accrual_days_per_month: '0' });
+                    onToast('success', 'Leave type added.');
+                    loadLeaveData();
+                  } catch (err) {
+                    onToast('error', err instanceof Error ? err.message : 'Failed to add leave type.');
+                  }
                 }}
-                className="p-1.5 rounded bg-rose-50 dark:bg-[#3E181E] text-rose-600 dark:text-[#F87171] hover:bg-rose-100 dark:hover:bg-[#55222B]"
+                className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-3 max-w-3xl"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            )}
-          />
+                <h3 className="text-sm font-bold text-slate-800 dark:text-white">Add Leave Type</h3>
+                <div className="flex flex-wrap gap-3 items-end">
+                  <div className="flex-1 min-w-[180px]">
+                    <label className={labelCls}>Leave Type Name</label>
+                    <input
+                      required
+                      placeholder="e.g. Compassionate Leave"
+                      value={newLeaveType.name}
+                      onChange={(e) => setNewLeaveType({ ...newLeaveType, name: e.target.value })}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="w-40">
+                    <label className={labelCls}>Monthly Accrual (days)</label>
+                    <input
+                      type="number"
+                      step="0.25"
+                      min="0"
+                      value={newLeaveType.accrual_days_per_month}
+                      onChange={(e) => setNewLeaveType({ ...newLeaveType, accrual_days_per_month: e.target.value })}
+                      className={inputCls}
+                    />
+                  </div>
+                  <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white">
+                    Add Leave Type
+                  </button>
+                </div>
+              </form>
+
+              <DataTable<any>
+                rowKey={(r) => String(r.id)}
+                rows={leaveTypes}
+                exportName="leave_types_settings"
+                columns={[
+                  { key: 'name', label: 'Leave Type' },
+                  {
+                    key: 'accrual_days_per_month',
+                    label: 'Accrual Days / Month',
+                    align: 'right',
+                    render: (r) => `${r.accrual_days_per_month} days/mo`,
+                  },
+                  {
+                    key: 'active',
+                    label: 'Status',
+                    render: (r) => <StatusBadge status={r.active === 1 ? 'Active' : 'Inactive'} />,
+                  },
+                ]}
+                renderActions={(r) => (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const nextRate = window.prompt(`Monthly accrual days for ${r.name}:`, String(r.accrual_days_per_month));
+                        if (nextRate === null) return;
+                        try {
+                          const updated = await apiFetch<any[]>(`/api/payroll/leave/types/${r.id}`, {
+                            method: 'PUT',
+                            json: { accrual_days_per_month: Number(nextRate || 0) },
+                          });
+                          setLeaveTypes(updated);
+                          onToast('success', 'Leave type updated.');
+                        } catch (err) {
+                          onToast('error', err instanceof Error ? err.message : 'Update failed.');
+                        }
+                      }}
+                      className="px-2 py-1 text-xs rounded bg-blue-50 dark:bg-[#14263D] text-blue-600 dark:text-[#60A5FA]"
+                    >
+                      Edit Rate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const updated = await apiFetch<any[]>(`/api/payroll/leave/types/${r.id}`, {
+                            method: 'PUT',
+                            json: { active: r.active !== 1 },
+                          });
+                          setLeaveTypes(updated);
+                          onToast('success', `${r.name} ${r.active === 1 ? 'disabled' : 'enabled'}.`);
+                        } catch (err) {
+                          onToast('error', err instanceof Error ? err.message : 'Update failed.');
+                        }
+                      }}
+                      className="px-2 py-1 text-xs rounded bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
+                    >
+                      {r.active === 1 ? 'Disable' : 'Enable'}
+                    </button>
+                  </div>
+                )}
+              />
+            </div>
+          )}
         </div>
-      )}
+        );
+      })()}
 
       {/* REPORTS */}
       {tab === 'reports' && (
@@ -909,26 +1183,43 @@ export function PayrollView({
               </div>
               <div className="flex items-center gap-2 no-print">
                 <button
-                  onClick={() => void downloadCsv(
-                    `payslip_${payslipDetail.employee?.employee_no || payslipDetail.payslip.id}.csv`,
-                    ['Type', 'Description', 'Amount / Balance'],
-                    payslipExportRows(payslipDetail),
-                    { details: payslipExportDetails(payslipDetail) }
-                  )}
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
-                >
-                  <Download className="w-3.5 h-3.5" /> CSV
-                </button>
-                <button
-                  onClick={() => void printPdfReport(
-                    `Official Payslip — ${payslipDetail.employee?.employee_no || ''}`,
-                    ['Type', 'Description', 'Amount / Balance'],
-                    payslipExportRows(payslipDetail),
-                    { details: payslipExportDetails(payslipDetail) }
-                  )}
+                  type="button"
+                  onClick={() => {
+                    const empName = `${payslipDetail.employee?.first_name || ''} ${payslipDetail.employee?.last_name || ''}`.trim();
+                    const pLabel = payslipDetail.period?.period_label || '';
+                    const lineRows = (payslipDetail.lines || []).map((l: any) => ({
+                      type: l.line_type,
+                      label: l.label,
+                      amount: fmtMoney(l.amount),
+                    }));
+                    exportToPdf({
+                      title: `Employee Payslip - ${empName}`,
+                      subtitle: `Period: ${pLabel} | Pay Date: ${payslipDetail.period?.pay_date || '-'} | Dept: ${payslipDetail.employee?.department || '-'}`,
+                      filename: `Payslip_${empName}_${pLabel}`,
+                      orientation: 'portrait',
+                      kpis: [
+                        { label: 'Gross Pay', value: fmtMoney(payslipDetail.item?.gross_pay || 0) },
+                        { label: 'Total Deductions', value: fmtMoney(payslipDetail.item?.total_deductions || 0) },
+                        { label: 'Net Pay', value: fmtMoney(payslipDetail.item?.net_pay || 0) },
+                      ],
+                      sections: [
+                        {
+                          columns: [
+                            { key: 'type', label: 'Type' },
+                            { key: 'label', label: 'Description', weight: 22 },
+                            { key: 'amount', label: 'Amount', align: 'right' },
+                          ],
+                          rows: lineRows,
+                        },
+                      ],
+                    });
+                  }}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
                 >
-                  <Printer className="w-3.5 h-3.5" /> PDF
+                  <FileDown className="w-3.5 h-3.5" /> Export PDF
+                </button>
+                <button onClick={() => printWithTitle(`Payslip - ${payslipDetail.employee?.first_name || ''} ${payslipDetail.employee?.last_name || ''} - ${payslipDetail.period?.period_label || ''}`)} className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]">
+                  <Printer className="w-3.5 h-3.5" /> Print Payslip
                 </button>
               </div>
             </div>

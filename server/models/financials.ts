@@ -9,7 +9,7 @@ function periodMovement(accountType: AccountType, dateFrom: string, dateTo: stri
     const je = jeMap.get(jl.journal_entry_id);
     if (!je) continue;
     if (je.entry_date < dateFrom || je.entry_date > dateTo) continue;
-    if (je.source_type === 'period_close' || je.source_type === 'year_end_close') continue;
+    if (je.source_type === 'period_close') continue;
     const t = totals.get(jl.account_id) || { debit: 0, credit: 0 };
     t.debit += jl.debit;
     t.credit += jl.credit;
@@ -26,31 +26,6 @@ function periodMovement(accountType: AccountType, dateFrom: string, dateTo: stri
     }
   }
   return result;
-}
-
-function closingBalances(accountType: AccountType, dateFrom: string, dateTo: string) {
-  const jeMap = new Map(store.journal_entries.map((entry) => [entry.id, entry]));
-  const totals = new Map<number, { debit: number; credit: number }>();
-  for (const line of store.journal_lines) {
-    const entry = jeMap.get(line.journal_entry_id);
-    if (!entry || entry.source_type === 'year_end_close') continue;
-    if (entry.entry_date < dateFrom || entry.entry_date > dateTo) continue;
-    const account = store.accounts.find((row) => row.id === line.account_id);
-    if (!account || account.type !== accountType) continue;
-    const total = totals.get(account.id) || { debit: 0, credit: 0 };
-    total.debit += line.debit;
-    total.credit += line.credit;
-    totals.set(account.id, total);
-  }
-
-  return store.accounts
-    .filter((account) => account.type === accountType)
-    .map((account) => {
-      const total = totals.get(account.id) || { debit: 0, credit: 0 };
-      const amount = accountType === 'Income' ? total.credit - total.debit : total.debit - total.credit;
-      return { code: account.code, name: account.name, amount };
-    })
-    .filter((row) => row.amount !== 0);
 }
 
 export function incomeStatement(dateFrom?: string, dateTo?: string) {
@@ -70,32 +45,12 @@ export function incomeStatement(dateFrom?: string, dateTo?: string) {
   };
 }
 
-export function closeYearToRetainedEarnings(year: number, userId: number | null = null) {
-  if (!Number.isInteger(year) || year < 1900 || year > 9999) throw new Error('Enter a valid financial year.');
-  const dateFrom = `${year}-01-01`;
-  const dateTo = `${year}-12-31`;
-  if (dateTo > todayIso()) throw new Error('A financial year cannot be closed before 31 December has been reached.');
-  if (store.journal_entries.some((entry) => entry.source_type === 'year_end_close' && entry.source_id === year)) {
-    throw new Error(`The financial year ${year} has already been closed.`);
-  }
-  const laterClose = store.journal_entries.find((entry) => entry.source_type === 'year_end_close' && Number(entry.source_id) > year);
-  if (laterClose) throw new Error(`Close financial years in order. Year ${Number(laterClose.source_id)} is already closed.`);
-
-  // Include any legacy intra-year period closes so already-closed balances
-  // are not closed a second time. The old 3200 P&L balance is also swept to RE.
-  const incomeLines = closingBalances('Income', dateFrom, dateTo);
-  const expenseLines = closingBalances('Expense', dateFrom, dateTo);
-  const profitAndLossAccount = store.accounts.find((account) => account.code === accounting.PROFIT_AND_LOSS_CODE);
-  const profitAndLossBalance = profitAndLossAccount
-    ? store.journal_lines.reduce((balance, line) => {
-        if (line.account_id !== profitAndLossAccount.id) return balance;
-        const entry = store.journal_entries.find((row) => row.id === line.journal_entry_id);
-        if (!entry || entry.entry_date > dateTo) return balance;
-        return balance + line.credit - line.debit;
-      }, 0)
-    : 0;
-  if (incomeLines.length === 0 && expenseLines.length === 0 && profitAndLossBalance === 0) {
-    throw new Error(`No income or expense activity was recorded in ${year} to close.`);
+export function closePeriodToProfitAndLoss(dateFrom: string, dateTo: string, userId: number | null = null) {
+  accounting.ensureProfitAndLossAccount();
+  const incomeLines = periodMovement('Income', dateFrom, dateTo);
+  const expenseLines = periodMovement('Expense', dateFrom, dateTo);
+  if (incomeLines.length === 0 && expenseLines.length === 0) {
+    throw new Error('No income or expense activity in this period to close.');
   }
 
   const lines: accounting.JournalLineInput[] = [];
@@ -121,34 +76,24 @@ export function closeYearToRetainedEarnings(year: number, userId: number | null 
     totalExpense += amt;
   }
 
-  if (profitAndLossBalance !== 0) {
-    lines.push({
-      account: accounting.PROFIT_AND_LOSS_CODE,
-      debit: profitAndLossBalance > 0 ? profitAndLossBalance : 0,
-      credit: profitAndLossBalance < 0 ? -profitAndLossBalance : 0,
-    });
-  }
-
-  const netIncome = totalIncome - totalExpense + profitAndLossBalance;
+  const netIncome = totalIncome - totalExpense;
   if (netIncome >= 0) {
-    lines.push({ account: '3100', debit: 0, credit: netIncome });
+    lines.push({ account: accounting.PROFIT_AND_LOSS_CODE, debit: 0, credit: netIncome });
   } else {
-    lines.push({ account: '3100', debit: -netIncome, credit: 0 });
+    lines.push({ account: accounting.PROFIT_AND_LOSS_CODE, debit: -netIncome, credit: 0 });
   }
 
   const journalId = accounting.postJournal({
     entry_date: dateTo,
-    description: `Year-end close - Income & Expenses to Retained Earnings (${year})`,
+    description: `Closing entry - Income & Expenses to Profit and Loss (${dateFrom} to ${dateTo})`,
     lines,
-    source_type: 'year_end_close',
-    source_id: year,
-    reference: `YE-CLOSE-${year}`,
+    source_type: 'period_close',
+    reference: `CLOSE-${dateTo}`,
     created_by: userId,
   });
 
   return {
     journal_id: journalId,
-    year,
     period: { from: dateFrom, to: dateTo },
     total_income_closed: totalIncome,
     total_expense_closed: totalExpense,
@@ -375,6 +320,22 @@ export function incomeStatementLocationTable(dateFrom?: string, dateTo?: string)
   };
 }
 
+function lastCloseDate(): string | null {
+  let maxDate: string | null = null;
+  for (const je of store.journal_entries) {
+    if (je.source_type === 'period_close') {
+      if (!maxDate || je.entry_date > maxDate) maxDate = je.entry_date;
+    }
+  }
+  return maxDate;
+}
+
+function addDaysIso(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 export function balanceSheet(asOfDate?: string) {
   const asOf = asOfDate || todayIso();
   const tb = accounting.trialBalance(asOf);
@@ -382,65 +343,24 @@ export function balanceSheet(asOfDate?: string) {
   const assets = tb.filter((r) => r.type === 'Asset');
   const liabilities = tb.filter((r) => r.type === 'Liability');
   const equity = tb.filter((r) => r.type === 'Equity');
-  const currentAssets = assets.filter((r) => r.balance_sheet_classification !== 'Non-current');
-  const nonCurrentAssets = assets.filter((r) => r.balance_sheet_classification === 'Non-current');
-  const currentLiabilities = liabilities.filter((r) => r.balance_sheet_classification !== 'Non-current');
-  const nonCurrentLiabilities = liabilities.filter((r) => r.balance_sheet_classification === 'Non-current');
 
   const totalAssets = assets.reduce((s, r) => s + (r.debit - r.credit), 0);
-  const totalCurrentAssets = currentAssets.reduce((s, r) => s + (r.debit - r.credit), 0);
-  const totalNonCurrentAssets = nonCurrentAssets.reduce((s, r) => s + (r.debit - r.credit), 0);
   const totalLiabilities = liabilities.reduce((s, r) => s + (r.credit - r.debit), 0);
-  const totalCurrentLiabilities = currentLiabilities.reduce((s, r) => s + (r.credit - r.debit), 0);
-  const totalNonCurrentLiabilities = nonCurrentLiabilities.reduce((s, r) => s + (r.credit - r.debit), 0);
-  const yearStart = `${asOf.slice(0, 4)}-01-01`;
-  const reportingYear = Number(asOf.slice(0, 4));
-  const yearClosed = store.journal_entries.some(
-    (entry) => entry.source_type === 'year_end_close' && Number(entry.source_id) === reportingYear && entry.entry_date <= asOf
-  );
-  const profitAndLossId = store.accounts.find((account) => account.code === accounting.PROFIT_AND_LOSS_CODE)?.id;
-  const currentYearProfitAndLossMovement = !yearClosed && profitAndLossId
-    ? store.journal_lines.reduce((movement, line) => {
-        if (line.account_id !== profitAndLossId) return movement;
-        const entry = store.journal_entries.find((row) => row.id === line.journal_entry_id);
-        if (!entry || entry.entry_date < yearStart || entry.entry_date > asOf) return movement;
-        return movement + line.credit - line.debit;
-      }, 0)
-    : 0;
-  const profitAndLossRow = equity.find((row) => row.code === accounting.PROFIT_AND_LOSS_CODE);
-  const adjustedProfitAndLossBalance = (profitAndLossRow ? profitAndLossRow.credit - profitAndLossRow.debit : 0) - currentYearProfitAndLossMovement;
-  const equityForDisplay = equity.filter((row) => row.code !== accounting.PROFIT_AND_LOSS_CODE);
-  if (profitAndLossId && adjustedProfitAndLossBalance !== 0) {
-    const account = store.accounts.find((row) => row.id === profitAndLossId)!;
-    equityForDisplay.push({
-      code: account.code,
-      name: account.name,
-      type: account.type,
-      balance_sheet_classification: account.balance_sheet_classification,
-      debit: adjustedProfitAndLossBalance < 0 ? -adjustedProfitAndLossBalance : 0,
-      credit: adjustedProfitAndLossBalance > 0 ? adjustedProfitAndLossBalance : 0,
-    });
-  }
-  const equityRecorded = equityForDisplay.reduce((s, r) => s + (r.credit - r.debit), 0);
-  const incomeForYear = yearClosed ? 0 : incomeStatement(yearStart, asOf).net_income;
-  const netIncomeToDate = incomeForYear;
+  const equityRecorded = equity.reduce((s, r) => s + (r.credit - r.debit), 0);
+
+  const lastClose = lastCloseDate();
+  const unclosedFrom = lastClose ? addDaysIso(lastClose, 1) : '0000-01-01';
+  const inc = incomeStatement(unclosedFrom, asOf);
+  const netIncomeToDate = inc.net_income;
   const totalEquity = equityRecorded + netIncomeToDate;
 
   return {
     as_of: asOf,
     assets,
-    current_assets: currentAssets,
-    non_current_assets: nonCurrentAssets,
-    total_current_assets: totalCurrentAssets,
-    total_non_current_assets: totalNonCurrentAssets,
     total_assets: totalAssets,
     liabilities,
-    current_liabilities: currentLiabilities,
-    non_current_liabilities: nonCurrentLiabilities,
-    total_current_liabilities: totalCurrentLiabilities,
-    total_non_current_liabilities: totalNonCurrentLiabilities,
     total_liabilities: totalLiabilities,
-    equity: equityForDisplay,
+    equity,
     profit_loss_current: netIncomeToDate,
     total_equity: totalEquity,
     total_liabilities_and_equity: totalLiabilities + totalEquity,

@@ -242,12 +242,12 @@ export function UsersView({ onToast }: { onToast: (t: 'success' | 'error', m: st
             <div>
               <label className={labelCls}>
                 <Key className="w-3 h-3 inline mr-1" />
-                {editUser ? 'Reset Password (leave blank to keep)' : 'Password * (min 6 chars)'}
+                {editUser ? 'Reset Password (leave blank to keep)' : 'Password * (min 8 chars, upper/lower/number)'}
               </label>
               <input
                 type="password"
                 required={!editUser}
-                minLength={password ? 6 : undefined}
+                minLength={password ? 8 : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className={inputCls}

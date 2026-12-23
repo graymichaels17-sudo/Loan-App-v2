@@ -1,12 +1,26 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import {
   store,
   hashSecret,
+  verifySecret,
   nowIso,
+  todayIso,
   nextId,
   nextGLCode,
+  nextSequenceNumber,
+  persistStore,
 } from './store.js';
 import { toCents, roundCents } from './money.js';
+import {
+  getDbEngine,
+  DB_PATH,
+  BACKUP_DIR,
+  createBackupNow,
+  listBackups,
+  resolveBackupPath,
+  restoreBackupFile,
+} from './db.js';
 import {
   AuthedRequest,
   MODULES,
@@ -14,6 +28,8 @@ import {
   ROLES,
   SESSION_TTL_MS,
   MIN_PASSWORD_LENGTH,
+  validatePasswordStrength,
+  checkRecoveryLookupRateLimit,
   AuthError,
   sanitizeUser,
   getPermissions,
@@ -41,7 +57,6 @@ import * as rollovers from './models/rollovers.js';
 import * as badDebts from './models/badDebts.js';
 import * as accounting from './models/accounting.js';
 import * as financials from './models/financials.js';
-import * as ecl from './models/ecl.js';
 import * as budgets from './models/budgets.js';
 import * as payroll from './models/payroll.js';
 import * as reports from './models/reports.js';
@@ -52,6 +67,9 @@ import * as treasury from './models/treasury.js';
 import * as collateral from './models/collateral.js';
 import * as audit from './models/audit.js';
 import { seedDemoFinancialData } from './models/demoSeed.js';
+import * as whatsapp from './whatsapp.js';
+import * as credit from './models/credit.js';
+import * as compliance from './models/compliance.js';
 
 export const apiRouter = Router();
 
@@ -169,6 +187,359 @@ apiRouter.get('/auth/sessions', requireAuth, (req: AuthedRequest, res) => {
   res.json({ sessions: listUserSessions(req.user!.id, token) });
 });
 
+const PORTAL_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+
+function setPortalCookie(req: any, res: any, token: string) {
+  const secure = Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+  const parts = [
+    `mf_portal_session=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.floor(PORTAL_SESSION_TTL_MS / 1000)}`,
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) parts.push('Secure', 'Partitioned');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function getPortalClient(req: any): typeof store.clients[number] | null {
+  const token = String(req.cookies?.mf_portal_session || req.headers.authorization?.replace(/^Bearer\s+/i, '') || '');
+  const session = store.borrower_sessions.get(token);
+  if (!session || session.expiresAt <= Date.now()) {
+    if (token) store.borrower_sessions.delete(token);
+    return null;
+  }
+  return store.clients.find((client) => client.id === session.clientId && client.status !== 'Blacklisted') || null;
+}
+
+apiRouter.post('/portal/activate', (req, res) => {
+  try {
+    const clientNo = String(req.body?.client_no || '').trim();
+    const identity = String(req.body?.identity || '').trim();
+    const password = String(req.body?.password || '');
+    if (!clientNo || !identity || password.length < 8) {
+      res.status(400).json({ error: 'Client number, identity, and a password of at least 8 characters are required.' });
+      return;
+    }
+    const client = store.clients.find((item) =>
+      item.client_no.toLowerCase() === clientNo.toLowerCase() &&
+      (item.national_id === identity || item.phone === identity)
+    );
+    if (!client) {
+      res.status(401).json({ error: 'The client number and identity do not match.' });
+      return;
+    }
+    if (store.borrower_accounts.some((account) => account.client_id === client.id)) {
+      res.status(409).json({ error: 'This portal account is already activated. Sign in instead.' });
+      return;
+    }
+    const { hash, salt } = hashSecret(password);
+    store.borrower_accounts.push({
+      id: nextId('borrower_accounts'),
+      client_id: client.id,
+      username: client.client_no,
+      password_hash: hash,
+      salt,
+      active: 1,
+      created_at: nowIso(),
+      last_login: null,
+    });
+    persistStore();
+    res.json({ ok: true, client_name: `${client.first_name} ${client.last_name}` });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/portal/login', (req, res) => {
+  try {
+    const username = String(req.body?.client_no || '').trim();
+    const password = String(req.body?.password || '');
+    const account = store.borrower_accounts.find((item) => item.active === 1 && item.username.toLowerCase() === username.toLowerCase());
+    if (!account || !verifySecret(password, account.password_hash, account.salt)) {
+      res.status(401).json({ error: 'Invalid client number or password.' });
+      return;
+    }
+    const client = store.clients.find((item) => item.id === account.client_id);
+    if (!client) {
+      res.status(401).json({ error: 'Borrower record not found.' });
+      return;
+    }
+    account.last_login = nowIso();
+    const token = crypto.randomBytes(32).toString('hex');
+    store.borrower_sessions.set(token, { clientId: client.id, expiresAt: Date.now() + PORTAL_SESSION_TTL_MS });
+    setPortalCookie(req, res, token);
+    res.json({
+      token,
+      client: {
+        id: client.id,
+        client_no: client.client_no,
+        name: `${client.first_name} ${client.last_name}`,
+        phone: client.phone,
+      },
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/public/loan-options', (_req, res) => {
+  res.json({
+    products: settings.listLoanProducts(true),
+    locations: settings.listLocations(true),
+  });
+});
+
+apiRouter.post('/loan-applications/submit', (req, res) => {
+  try {
+    const body = req.body || {};
+    const firstName = String(body.first_name || '').trim();
+    const lastName = String(body.last_name || '').trim();
+    const nationalId = String(body.national_id || '').trim();
+    const phone = String(body.phone || '').trim();
+    if (!firstName || !lastName || !nationalId || !phone) {
+      res.status(400).json({ error: 'First name, surname, National ID, and phone number are required.' });
+      return;
+    }
+    const requestedAmount = body._in_cents ? roundCents(body.requested_amount) : toCents(body.requested_amount);
+    if (requestedAmount <= 0) throw new Error('Requested amount must be positive.');
+    const termMonths = Math.max(1, Math.trunc(Number(body.term_months || 1)));
+    const existingClient = store.clients.find((client) =>
+      client.national_id === nationalId || (phone && client.phone === phone)
+    );
+    const applicationNo = nextSequenceNumber(store.loan_applications, 'application_no', 'APP', 6);
+    const application = {
+      id: nextId('loan_applications'),
+      application_no: applicationNo,
+      status: 'Submitted' as const,
+      client_id: existingClient?.id || null,
+      first_name: firstName,
+      last_name: lastName,
+      national_id: nationalId,
+      gender: (['Male', 'Female', 'Other'].includes(String(body.gender)) ? body.gender : '') as 'Male' | 'Female' | 'Other' | '',
+      phone,
+      address: String(body.address || '').trim(),
+      location: String(body.location || '').trim(),
+      occupation: String(body.occupation || '').trim(),
+      average_income: body._in_cents ? roundCents(body.average_income || 0) : toCents(body.average_income || 0),
+      product_id: body.product_id ? Number(body.product_id) : null,
+      requested_amount: requestedAmount,
+      term_months: termMonths,
+      repayment_frequency: ['weekly', 'biweekly', 'monthly'].includes(body.repayment_frequency) ? body.repayment_frequency : 'monthly',
+      purpose: String(body.purpose || '').trim(),
+      guarantor_name: String(body.guarantor_name || '').trim(),
+      guarantor_phone: String(body.guarantor_phone || '').trim(),
+      guarantor_national_id: String(body.guarantor_national_id || '').trim(),
+      collateral: String(body.collateral || '').trim(),
+      document_refs: Array.isArray(body.document_refs) ? body.document_refs.map((item: unknown) => String(item).trim()).filter(Boolean) : [],
+      review_notes: '',
+      reviewer_id: null,
+      converted_loan_id: null,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    store.loan_applications.push(application);
+    persistStore();
+    res.status(201).json({
+      application_no: application.application_no,
+      status: application.status,
+      created_at: application.created_at,
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/loan-applications/lookup', (req, res) => {
+  const applicationNo = String(req.query.application_no || '').trim();
+  const phone = String(req.query.phone || '').trim();
+  if (!applicationNo || !phone) {
+    res.status(400).json({ error: 'Application number and phone number are required.' });
+    return;
+  }
+  const application = store.loan_applications.find((item) =>
+    item.application_no.toLowerCase() === applicationNo.toLowerCase() && item.phone === phone
+  );
+  if (!application) {
+    res.status(404).json({ error: 'Application not found.' });
+    return;
+  }
+  res.json({
+    application_no: application.application_no,
+    status: application.status,
+    requested_amount: application.requested_amount,
+    first_name: application.first_name,
+    last_name: application.last_name,
+    created_at: application.created_at,
+    updated_at: application.updated_at,
+  });
+});
+
+apiRouter.get('/loan-applications', requireAuth, requirePermission('Loans', 'view'), (_req, res) => {
+  res.json(store.loan_applications.slice().sort((a, b) => b.id - a.id));
+});
+
+apiRouter.get('/loan-applications/:id/credit', requireAuth, requirePermission('Loans', 'view'), (req, res) => {
+  try {
+    const application = store.loan_applications.find((item) => item.id === Number(req.params.id));
+    if (!application) throw new Error('Loan application not found.');
+    const product = application.product_id
+      ? store.loan_products.find((item) => item.id === application.product_id)
+      : null;
+    res.json(credit.analyzeCredit({
+      client_id: application.client_id,
+      national_id: application.national_id,
+      phone: application.phone,
+      average_income: application.average_income,
+      requested_amount: application.requested_amount,
+      term_months: application.term_months,
+      interest_rate: product?.interest_rate || 0,
+      repayment_frequency: application.repayment_frequency,
+    }));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.put('/loan-applications/:id/status', requireAuth, requirePermission('Loans', 'approve'), (req: AuthedRequest, res) => {
+  try {
+    const application = store.loan_applications.find((item) => item.id === Number(req.params.id));
+    if (!application) throw new Error('Loan application not found.');
+    const allowed = ['Submitted', 'Under Review', 'Needs Information', 'Approved', 'Declined'];
+    const status = String(req.body?.status || '');
+    if (!allowed.includes(status)) throw new Error('Invalid application status.');
+    if (application.converted_loan_id) throw new Error('Converted applications cannot be changed.');
+    application.status = status as typeof application.status;
+    application.review_notes = String(req.body?.review_notes || application.review_notes).trim();
+    application.reviewer_id = req.user!.id;
+    application.updated_at = nowIso();
+    persistStore();
+    res.json(application);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/loan-applications/:id/convert', requireAuth, requirePermission('Loans', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const application = store.loan_applications.find((item) => item.id === Number(req.params.id));
+    if (!application) throw new Error('Loan application not found.');
+    if (application.converted_loan_id) throw new Error('Application has already been converted.');
+    if (application.status === 'Declined') throw new Error('Declined applications cannot be converted.');
+
+    let clientId = application.client_id;
+    if (!clientId) {
+      clientId = clients.createClient({
+        first_name: application.first_name,
+        last_name: application.last_name,
+        national_id: application.national_id,
+        gender: application.gender || null,
+        phone: application.phone,
+        address: application.address,
+        location: application.location,
+        occupation: application.occupation,
+        average_income: application.average_income,
+        guarantor: application.guarantor_name,
+        guarantor_phone: application.guarantor_phone,
+      }, req.user!.id);
+      application.client_id = clientId;
+    }
+    const product = application.product_id ? store.loan_products.find((item) => item.id === application.product_id) : null;
+    const loanId = loans.createLoan({
+      client_id: clientId,
+      product_id: product?.id ?? null,
+      principal: application.requested_amount,
+      interest_rate: product?.interest_rate ?? 0,
+      interest_method: product?.interest_method ?? 'flat',
+      rate_period: product?.rate_period ?? 'month',
+      term_months: application.term_months,
+      repayment_frequency: application.repayment_frequency,
+      admin_fee: product?.admin_fee_pct ? Math.round(application.requested_amount * product.admin_fee_pct / 100) : 0,
+      purpose: application.purpose,
+      collateral: application.collateral,
+    }, req.user!.id);
+    application.converted_loan_id = loanId;
+    application.status = 'Approved';
+    application.reviewer_id = req.user!.id;
+    application.updated_at = nowIso();
+    persistStore();
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Loans',
+      action: 'APPLICATION_CONVERTED',
+      entity_ref: application.application_no,
+      summary: `Converted application ${application.application_no} to pending loan ${loans.getLoan(loanId)?.loan_no || loanId}.`,
+    });
+    res.json({ application, loan_id: loanId, loan_no: loans.getLoan(loanId)?.loan_no || '' });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/portal/logout', (req, res) => {
+  const token = String(req.cookies?.mf_portal_session || '');
+  if (token) store.borrower_sessions.delete(token);
+  res.setHeader('Set-Cookie', 'mf_portal_session=; Path=/; Max-Age=0');
+  res.json({ ok: true });
+});
+
+apiRouter.get('/portal/overview', (req, res) => {
+  const client = getPortalClient(req);
+  if (!client) {
+    res.status(401).json({ error: 'Portal session expired. Please sign in again.' });
+    return;
+  }
+
+  const clientLoans = store.loans
+    .filter((loan) => loan.client_id === client.id)
+    .sort((a, b) => b.id - a.id)
+    .map((loan) => {
+      const balance = loans.outstandingBalance(loan.id);
+      const ledger = loans.loanStatementLedger(loan.id);
+      const nextInstallment = store.repayment_schedule
+        .filter((row) => row.loan_id === loan.id && row.status !== 'Paid')
+        .sort((a, b) => a.due_date.localeCompare(b.due_date))[0];
+      return {
+        id: loan.id,
+        loan_no: loan.loan_no,
+        status: loan.status,
+        principal: loan.principal,
+        outstanding: balance.total,
+        disbursement_date: loan.disbursement_date,
+        maturity_date: loan.maturity_date,
+        next_due_date: nextInstallment?.due_date || null,
+        next_due_amount: nextInstallment
+          ? roundCents(nextInstallment.principal_due - nextInstallment.principal_paid +
+              nextInstallment.interest_due - nextInstallment.interest_paid +
+              nextInstallment.penalty_charged - nextInstallment.penalty_paid)
+          : 0,
+        repayments: loans.listRepayments({ loan_id: loan.id }).slice(0, 20),
+        schedule: ledger.rows,
+      };
+    });
+
+  const portalSavings = savings.listSavingsAccounts({ client_id: client.id }).map((account) => ({
+    account_no: account.account_no,
+    product_name: account.product_name,
+    balance: account.balance,
+    status: account.status,
+    transactions: savings.listSavingsTransactions(account.id).slice(0, 20),
+  }));
+  const statement = reports.clientStatement(client.id, 'all');
+
+  res.json({
+    client: {
+      client_no: client.client_no,
+      name: `${client.first_name} ${client.last_name}`,
+      phone: client.phone,
+      location: client.location,
+    },
+    loans: clientLoans,
+    savings: portalSavings,
+    statement,
+  });
+});
+
 apiRouter.post('/auth/revoke-sessions', requireAuth, (req: AuthedRequest, res) => {
   const token = getTokenFromRequest(req);
   const revoked = revokeUserSessions(req.user!.id, token);
@@ -183,31 +554,46 @@ apiRouter.post('/auth/revoke-sessions', requireAuth, (req: AuthedRequest, res) =
 });
 
 apiRouter.post('/auth/forgot-password/question', (req, res) => {
-  const { username } = req.body || {};
-  const q = getSecurityQuestion(String(username || '').trim());
-  if (!q) {
-    res.status(404).json({
-      error: 'No security question found for this active username. Ask an administrator to reset your password.',
-    });
-    return;
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  try {
+    checkRecoveryLookupRateLimit(ip);
+    const { username } = req.body || {};
+    const uname = String(username || '').trim();
+    const q = uname ? getSecurityQuestion(uname) : null;
+    if (!q) {
+      res.status(404).json({
+        error: 'Unable to look up a recovery question for this account. Verify the username or contact an administrator.',
+      });
+      return;
+    }
+    res.json({ question: q });
+  } catch (err) {
+    handleError(res, err);
   }
-  res.json({ question: q });
 });
 
 apiRouter.post('/auth/forgot-password/reset', (req, res) => {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const { username, answer, new_password } = req.body || {};
+  const uname = String(username || '').trim();
   try {
-    const { username, answer, new_password } = req.body || {};
-    const uname = String(username || '').trim();
-    resetPasswordWithSecurityAnswer(uname, String(answer || ''), String(new_password || ''));
+    resetPasswordWithSecurityAnswer(uname, String(answer || ''), String(new_password || ''), ip);
     audit.logAudit({
       user_id: null,
       module: 'Auth',
       action: 'PASSWORD_RESET',
-      entity_ref: uname,
-      summary: `Password reset via security question for '${uname}'`,
+      entity_ref: uname || 'unknown',
+      summary: `Password reset via security question for '${uname}' from ${ip}`,
     });
     res.json({ ok: true });
   } catch (err) {
+    audit.logAudit({
+      user_id: null,
+      module: 'Auth',
+      action: 'PASSWORD_RESET_FAILED',
+      entity_ref: uname || 'unknown',
+      summary: `Failed password recovery attempt for '${uname || 'blank'}' from ${ip}`,
+    });
     handleError(res, err);
   }
 });
@@ -255,6 +641,29 @@ apiRouter.get('/company', (_req, res) => {
   res.json(settings.getCompanyDetails());
 });
 
+apiRouter.get('/communications/whatsapp/status', requireAuth, requireAdmin, (_req, res) => {
+  res.json(whatsapp.getWhatsAppStatusSummary());
+});
+
+apiRouter.put('/communications/whatsapp/config', requireAuth, requireAdmin, (req, res) => {
+  try {
+    res.json(whatsapp.updateWhatsAppConfig(req.body || {}));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/communications/whatsapp/test', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const phone = String(req.body?.recipient_phone || '').trim();
+    if (!phone) throw new Error('Recipient phone number is required.');
+    const result = await whatsapp.sendWhatsAppText(phone, 'Test message from Microfinance Manager. Your WhatsApp integration is working.');
+    res.json(result);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
 apiRouter.put('/company', requireAuth, requireAdmin, (req, res) => {
   try {
     settings.saveCompanyDetails(req.body || {});
@@ -267,6 +676,322 @@ apiRouter.put('/company', requireAuth, requireAdmin, (req, res) => {
 // ---------------------------------------------------------------------
 // Dashboard
 // ---------------------------------------------------------------------
+
+apiRouter.get('/compliance/policy', requireAuth, requireAdmin, (_req, res) => {
+  res.json({
+    enabled: store.company_details.maker_checker_enabled === 'true',
+    threshold_cents: Number(store.company_details.maker_checker_threshold_cents || 500000),
+  });
+});
+
+apiRouter.put('/compliance/policy', requireAuth, requireAdmin, (req, res) => {
+  try {
+    store.company_details.maker_checker_enabled = req.body?.enabled ? 'true' : 'false';
+    const threshold = req.body?._in_cents
+      ? roundCents(req.body.threshold_cents)
+      : toCents(req.body.threshold_cents);
+    store.company_details.maker_checker_threshold_cents = String(Math.max(0, threshold));
+    persistStore();
+    res.json({
+      enabled: store.company_details.maker_checker_enabled === 'true',
+      threshold_cents: Number(store.company_details.maker_checker_threshold_cents),
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/compliance/overview', requireAuth, requirePermission('Audit', 'view'), (_req, res) => {
+  const alerts = compliance.scanComplianceAlerts();
+  res.json({
+    alerts,
+    approval_requests: store.approval_requests.slice().sort((a, b) => b.id - a.id),
+    open_alert_count: alerts.filter((alert) => alert.status === 'Open').length,
+    pending_approval_count: store.approval_requests.filter((request) => request.status === 'Pending').length,
+  });
+});
+
+apiRouter.post('/compliance/approval-requests', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    const body = req.body || {};
+    const allowed = ['loan_approval', 'loan_disbursement', 'bad_debt_writeoff', 'journal_entry', 'application_conversion'];
+    if (!allowed.includes(String(body.action))) throw new Error('Invalid approval action.');
+    const request = compliance.createApprovalRequest({
+      action: body.action,
+      entity_type: String(body.entity_type || 'Record'),
+      entity_id: Number(body.entity_id),
+      entity_ref: String(body.entity_ref || ''),
+      amount: body._in_cents ? roundCents(body.amount) : toCents(body.amount),
+      summary: String(body.summary || ''),
+      requested_by: req.user!.id,
+      payload: body.payload || {},
+    });
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Compliance',
+      action: 'APPROVAL_REQUESTED',
+      entity_ref: request.entity_ref,
+      summary: `Requested maker-checker approval for ${request.action}.`,
+    });
+    persistStore();
+    res.status(201).json(request);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/compliance/approval-requests/:id/decide', requireAuth, requirePermission('Audit', 'approve'), (req: AuthedRequest, res) => {
+  try {
+    const decision = req.body?.decision === 'Rejected' ? 'Rejected' : req.body?.decision === 'Approved' ? 'Approved' : null;
+    if (!decision) throw new Error("Decision must be 'Approved' or 'Rejected'.");
+    const request = compliance.decideApprovalRequest(
+      Number(req.params.id),
+      decision,
+      req.user!.id,
+      String(req.body?.notes || '')
+    );
+    if (decision === 'Approved' && request.action === 'loan_approval') {
+      loans.setApprovalStatus(request.entity_id, 'Approved', req.user!.id);
+      const payload = request.payload || {};
+      if (payload.disbursement_date) {
+        const loan = loans.getLoan(request.entity_id);
+        if (loan) {
+          loans.disburseLoan({
+            loan_id: request.entity_id,
+            amount: loan.principal,
+            disbursement_date: String(payload.disbursement_date),
+            method: payload.method === 'Mobile Money' || payload.method === 'Cheque' || payload.method === 'Bank Transfer'
+              ? payload.method
+              : 'Cash',
+            reference: payload.reference ? String(payload.reference) : null,
+            user_id: req.user!.id,
+          });
+        }
+      }
+    }
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Compliance',
+      action: decision === 'Approved' ? 'APPROVAL_GRANTED' : 'APPROVAL_REJECTED',
+      entity_ref: request.entity_ref,
+      summary: `${decision} maker-checker request ${request.id} for ${request.action}.`,
+    });
+    persistStore();
+    res.json(request);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/compliance/alerts/:id/review', requireAuth, requirePermission('Audit', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const alert = store.compliance_alerts.find((item) => item.id === Number(req.params.id));
+    if (!alert) throw new Error('Compliance alert not found.');
+    const status = req.body?.status;
+    if (!['Reviewed', 'Cleared'].includes(status)) throw new Error("Status must be 'Reviewed' or 'Cleared'.");
+    alert.status = status;
+    alert.reviewed_by = req.user!.id;
+    alert.reviewed_at = nowIso();
+    alert.review_notes = String(req.body?.notes || '').trim() || null;
+    persistStore();
+    res.json(alert);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+apiRouter.get('/communications', requireAuth, requirePermission('Loans', 'view'), (_req, res) => {
+  const messages = store.communication_messages
+    .slice()
+    .sort((a, b) => b.id - a.id)
+    .map((message) => {
+      const client = message.client_id ? store.clients.find((item) => item.id === message.client_id) : null;
+      const loan = message.loan_id ? store.loans.find((item) => item.id === message.loan_id) : null;
+      return {
+        ...message,
+        client_name: client ? `${client.first_name} ${client.last_name}` : '',
+        loan_no: loan?.loan_no || '',
+      };
+    });
+  res.json({
+    messages,
+    whatsapp_status: whatsapp.getWhatsAppStatusSummary(),
+  });
+});
+
+apiRouter.post('/communications/send', requireAuth, requirePermission('Loans', 'edit'), async (req: AuthedRequest, res) => {
+  try {
+    const body = req.body || {};
+    const channel = body.channel === 'SMS' ? 'SMS' : 'WhatsApp';
+    const clientId = body.client_id ? Number(body.client_id) : null;
+    const loanId = body.loan_id ? Number(body.loan_id) : null;
+    const client = clientId ? store.clients.find((item) => item.id === clientId) : null;
+    const loan = loanId ? store.loans.find((item) => item.id === loanId) : null;
+    const phone = String(body.recipient_phone || client?.phone || '').trim();
+    if (!phone) throw new Error('A recipient phone number is required.');
+    const bodyText = String(body.body || '').trim();
+    if (!bodyText) throw new Error('Message body is required.');
+
+    const message = {
+      id: nextId('communication_messages'),
+      channel: channel as 'SMS' | 'WhatsApp',
+      recipient_phone: phone,
+      client_id: client?.id || null,
+      loan_id: loan?.id || null,
+      template_key: String(body.template_key || 'custom'),
+      body: bodyText,
+      status: 'Queued' as 'Queued' | 'Sent' | 'Failed',
+      provider_message_id: null as string | null,
+      error: null as string | null,
+      created_by: req.user!.id,
+      created_at: nowIso(),
+      sent_at: null as string | null,
+    };
+    store.communication_messages.push(message);
+
+    if (channel === 'WhatsApp') {
+      try {
+        const result = await whatsapp.sendWhatsAppText(phone, bodyText);
+        message.status = 'Sent';
+        message.provider_message_id = result.messageId || null;
+        message.sent_at = nowIso();
+      } catch (err) {
+        message.status = 'Failed';
+        message.error = err instanceof Error ? err.message : String(err);
+      }
+    } else {
+      message.status = 'Failed';
+      message.error = 'SMS provider is not configured. Use WhatsApp or configure an SMS provider.';
+    }
+    persistStore();
+    if (message.status === 'Failed') {
+      res.status(502).json({ ...message, error: message.error });
+      return;
+    }
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Communications',
+      action: 'MESSAGE_SENT',
+      entity_ref: client?.client_no || phone,
+      summary: `Sent ${channel} message to ${phone}.`,
+    });
+    res.json(message);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    const today = req.query.as_of ? String(req.query.as_of) : todayIso();
+    const pendingApprovals = store.loans.filter((loan) => loan.approval_status === 'Pending').length;
+    const arrears = reports.arrearsReport(today);
+    const dueToday = reports.expectedCollectionsReport(today).rows.filter((item) => item.oldest_due_date === today);
+    const items: Array<{
+      id: string;
+      severity: 'critical' | 'warning' | 'info';
+      title: string;
+      detail: string;
+      page: string;
+      tab?: string;
+    }> = [];
+
+    if (pendingApprovals > 0) {
+      items.push({
+        id: 'pending-approvals',
+        severity: 'warning',
+        title: `${pendingApprovals} loan${pendingApprovals === 1 ? '' : 's'} awaiting approval`,
+        detail: 'Review applications before disbursement.',
+        page: 'loans',
+        tab: 'approvals',
+      });
+    }
+    if (arrears.length > 0) {
+      const overdueTotal = arrears.reduce((sum, item) => sum + item.amount_overdue, 0);
+      items.push({
+        id: 'arrears',
+        severity: 'critical',
+        title: `${arrears.length} overdue account${arrears.length === 1 ? '' : 's'}`,
+        detail: `${fmtCents(overdueTotal)} outstanding in arrears.`,
+        page: 'collections',
+      });
+    }
+    if (dueToday.length > 0) {
+      const dueTotal = dueToday.reduce((sum, item) => sum + item.amount, 0);
+      items.push({
+        id: 'due-today',
+        severity: 'info',
+        title: `${dueToday.length} collection${dueToday.length === 1 ? '' : 's'} due today`,
+        detail: `${fmtCents(dueTotal)} expected from scheduled installments.`,
+        page: 'collections',
+      });
+    }
+
+    res.json({ items, unread: items.length });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+function fmtCents(cents: number): string {
+  return `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+apiRouter.get('/collections', requireAuth, (req, res) => {
+  try {
+    const asOf = req.query.as_of ? String(req.query.as_of) : undefined;
+    const arrears = reports.arrearsReport(asOf);
+    const dueReport = reports.expectedCollectionsReport(asOf);
+    const due = dueReport.rows;
+    res.json({
+      as_of: asOf || todayIso(),
+      arrears,
+      due,
+      activities: store.audit_logs
+        .filter((entry) => entry.module === 'Collections')
+        .slice()
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .slice(0, 100),
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/collections/:loanId/activity', requireAuth, requirePermission('Loans', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const loanId = Number(req.params.loanId);
+    const loan = store.loans.find((item) => item.id === loanId);
+    if (!loan) throw new Error('Loan not found.');
+
+    const activity = String(req.body?.activity || '').trim();
+    const allowed = ['Call', 'SMS', 'Visit', 'Promise to Pay', 'Note'];
+    if (!allowed.includes(activity)) throw new Error('Invalid collection activity.');
+    const note = String(req.body?.note || '').trim();
+    const promiseDate = String(req.body?.promise_date || '').trim();
+    if (activity === 'Promise to Pay' && !promiseDate) {
+      throw new Error('Promise date is required.');
+    }
+
+    const client = store.clients.find((item) => item.id === loan.client_id);
+    const summary = [
+      `${activity} for ${loan.loan_no}`,
+      client ? `(${client.first_name} ${client.last_name})` : '',
+      activity === 'Promise to Pay' ? `- promise date ${promiseDate}` : '',
+      note ? `- ${note}` : '',
+    ].filter(Boolean).join(' ');
+
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Collections',
+      action: activity.toUpperCase().replace(/\s+/g, '_'),
+      entity_ref: loan.loan_no,
+      summary,
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
 
 apiRouter.get('/dashboard', requireAuth, (req, res) => {
   try {
@@ -350,25 +1075,16 @@ apiRouter.get('/dashboard', requireAuth, (req, res) => {
 // ---------------------------------------------------------------------
 
 apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
-  const q = String(req.query.q || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toLowerCase();
+  const q = String(req.query.q || '').trim().toLowerCase();
   if (!q) return res.json({ items: [] });
-  const terms = q.split(/\s+/).filter(Boolean);
-  const matches = (value: string) => {
-    const hay = value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-    return terms.every((term) => hay.includes(term));
-  };
 
   const items: Array<{ type: string; id: number; title: string; subtitle: string; nav: string }> = [];
   const clientMap = new Map(store.clients.map((c) => [c.id, c]));
 
   if (hasPermission(req.user, 'Clients', 'view')) {
     for (const c of store.clients) {
-      const hay = `${c.client_no} ${c.first_name} ${c.last_name} ${c.national_id || ''} ${c.phone || ''} ${c.location || ''} ${c.status}`;
-      if (matches(hay)) {
+      const hay = `${c.client_no} ${c.first_name} ${c.last_name} ${c.national_id || ''} ${c.phone || ''}`.toLowerCase();
+      if (hay.includes(q)) {
         items.push({
           type: 'Client',
           id: c.id,
@@ -383,8 +1099,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   if (hasPermission(req.user, 'Loans', 'view')) {
     for (const l of store.loans) {
       const c = clientMap.get(l.client_id);
-      const hay = `${l.loan_no} ${c ? `${c.first_name} ${c.last_name} ${c.location || ''}` : ''} ${l.purpose || ''} ${l.status} ${l.interest_method}`;
-      if (matches(hay)) {
+      const hay = `${l.loan_no} ${c ? `${c.first_name} ${c.last_name}` : ''} ${l.purpose || ''}`.toLowerCase();
+      if (hay.includes(q)) {
         items.push({
           type: 'Loan',
           id: l.id,
@@ -399,8 +1115,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
   if (hasPermission(req.user, 'Savings', 'view')) {
     for (const s of store.savings_accounts) {
       const c = clientMap.get(s.client_id);
-      const hay = `${s.account_no} ${c ? `${c.first_name} ${c.last_name} ${c.location || ''}` : ''} ${s.status}`;
-      if (matches(hay)) {
+      const hay = `${s.account_no} ${c ? `${c.first_name} ${c.last_name}` : ''}`.toLowerCase();
+      if (hay.includes(q)) {
         items.push({
           type: 'Savings',
           id: s.id,
@@ -414,8 +1130,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
 
   if (hasPermission(req.user, 'Fixed Assets', 'view')) {
     for (const a of store.fixed_assets) {
-      const hay = `${a.asset_no} ${a.name} ${a.category} ${a.serial_no || ''} ${a.location || ''} ${a.status}`;
-      if (matches(hay)) {
+      const hay = `${a.asset_no} ${a.name} ${a.category} ${a.serial_no || ''}`.toLowerCase();
+      if (hay.includes(q)) {
         items.push({
           type: 'Asset',
           id: a.id,
@@ -429,8 +1145,8 @@ apiRouter.get('/search', requireAuth, (req: AuthedRequest, res) => {
 
   if (hasPermission(req.user, 'Payroll', 'view')) {
     for (const e of store.employees) {
-      const hay = `${e.employee_no} ${e.first_name} ${e.last_name} ${e.job_title || ''} ${e.department || ''} ${e.employment_type} ${e.active ? 'Active' : 'Inactive'}`;
-      if (matches(hay)) {
+      const hay = `${e.employee_no} ${e.first_name} ${e.last_name} ${e.job_title || ''} ${e.department || ''}`.toLowerCase();
+      if (hay.includes(q)) {
         items.push({
           type: 'Employee',
           id: e.id,
@@ -510,7 +1226,6 @@ apiRouter.post('/clients/bulk', requireAuth, requirePermission('Clients', 'edit'
             national_id: r.national_id || null,
             gender: r.gender || null,
             location: r.location || null,
-            status: ['Active', 'Inactive', 'Blacklisted'].includes(r.status) ? r.status : 'Active',
             phone: r.phone || null,
             address: r.address || null,
             occupation: r.occupation || null,
@@ -560,16 +1275,34 @@ apiRouter.get('/clients/:id/history', requireAuth, requirePermission('Clients', 
   res.json(clients.clientLoanHistory(Number(req.params.id)));
 });
 
-apiRouter.get('/clients/:id/statement', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
+apiRouter.get('/clients/:id/behavior', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
+  res.json(clients.clientPaymentBehavior(Number(req.params.id)));
+});
+
+apiRouter.get('/clients/:id/credit', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
   try {
-    res.json(clients.clientLoanStatement(Number(req.params.id), String(req.query.status || 'all')));
+    const client = clients.getClient(Number(req.params.id));
+    if (!client) throw new Error('Client not found.');
+    res.json(credit.analyzeCredit({
+      client_id: client.id,
+      national_id: client.national_id || '',
+      phone: client.phone || '',
+      average_income: client.average_income || 0,
+      requested_amount: 0,
+      term_months: 1,
+    }));
   } catch (err) {
     handleError(res, err);
   }
 });
 
-apiRouter.get('/clients/:id/behavior', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
-  res.json(clients.clientPaymentBehavior(Number(req.params.id)));
+apiRouter.get('/clients/:id/statement', requireAuth, requirePermission('Clients', 'view'), (req, res) => {
+  try {
+    const status = req.query.status ? String(req.query.status) : 'all';
+    res.json(reports.clientStatement(Number(req.params.id), status));
+  } catch (err) {
+    handleError(res, err);
+  }
 });
 
 // ---------------------------------------------------------------------
@@ -758,6 +1491,22 @@ apiRouter.post('/loans/:id/approve', requireAuth, requirePermission('Loans', 'ap
     if (action !== 'Approved' && action !== 'Declined') {
       throw new Error("action must be 'Approved' or 'Declined'");
     }
+    const loanForGate = loans.getLoan(loanId);
+    if (action === 'Approved' && loanForGate && compliance.isHighValueAction('loan_approval', loanForGate.principal)) {
+      const request = compliance.createApprovalRequest({
+        action: 'loan_approval',
+        entity_type: 'Loan',
+        entity_id: loanId,
+        entity_ref: loanForGate.loan_no,
+        amount: loanForGate.principal,
+        summary: `Approve loan ${loanForGate.loan_no} for ${(loanForGate.principal / 100).toFixed(2)}.`,
+        requested_by: req.user!.id,
+        payload: { disbursement_date: disbursement_date || null, method: method || 'Cash', reference: reference || null },
+      });
+      persistStore();
+      res.status(202).json({ pending_approval: true, approval_request: request });
+      return;
+    }
     loans.setApprovalStatus(loanId, action, req.user!.id);
     if (action === 'Approved' && disbursement_date) {
       const loan = loans.getLoan(loanId)!;
@@ -867,7 +1616,14 @@ apiRouter.get('/loans/:id/schedule', requireAuth, requirePermission('Loans', 'vi
 
 apiRouter.get('/loans/:id/statement', requireAuth, requirePermission('Loans', 'view'), (req, res) => {
   try {
-    res.json(reports.consolidatedLoanStatement(Number(req.params.id)));
+    const exact = req.query.exact === '1' || req.query.exact === 'true';
+    const loanIds = req.query.ids
+      ? String(req.query.ids)
+          .split(',')
+          .map((x) => Number(x.trim()))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      : undefined;
+    res.json(reports.consolidatedLoanStatement(Number(req.params.id), { exact, loanIds }));
   } catch (err) {
     handleError(res, err);
   }
@@ -912,6 +1668,102 @@ apiRouter.put('/installments/:id/penalty', requireAuth, requirePermission('Loans
 // ---------------------------------------------------------------------
 // Repayments
 // ---------------------------------------------------------------------
+
+apiRouter.get('/payment-links', requireAuth, requirePermission('Loans', 'view'), (_req, res) => {
+  const links = store.payment_links
+    .slice()
+    .sort((a, b) => b.id - a.id)
+    .map((link) => {
+      const loan = loans.getLoan(link.loan_id);
+      const client = loan ? store.clients.find((item) => item.id === loan.client_id) : null;
+      return {
+        ...link,
+        loan_no: loan?.loan_no || '',
+        client_name: client ? `${client.first_name} ${client.last_name}` : '',
+      };
+    });
+  res.json(links);
+});
+
+apiRouter.post('/payment-links', requireAuth, requirePermission('Loans', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const body = req.body || {};
+    const loan = loans.getLoan(Number(body.loan_id));
+    if (!loan) throw new Error('Loan not found.');
+    const amount = body._in_cents ? roundCents(body.amount) : toCents(body.amount);
+    if (amount <= 0) throw new Error('Amount must be positive.');
+    const expiresAt = String(body.expires_at || '').trim();
+    if (!expiresAt) throw new Error('Payment link expiry date is required.');
+
+    const reference = nextSequenceNumber(store.payment_links, 'reference', 'PAY');
+    const link = {
+      id: nextId('payment_links'),
+      loan_id: loan.id,
+      amount,
+      reference,
+      status: 'Active' as const,
+      expires_at: expiresAt,
+      created_by: req.user!.id,
+      created_at: nowIso(),
+      paid_at: null,
+      statement_line_id: null,
+    };
+    store.payment_links.push(link);
+    persistStore();
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Loans',
+      action: 'PAYMENT_LINK_CREATED',
+      entity_ref: loan.loan_no,
+      summary: `Created payment link ${reference} for ${(amount / 100).toFixed(2)}.`,
+    });
+    res.json({ ...link, loan_no: loan.loan_no, payment_url: `/pay/${encodeURIComponent(reference)}` });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/payment-links/:id/cancel', requireAuth, requirePermission('Loans', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const link = store.payment_links.find((item) => item.id === Number(req.params.id));
+    if (!link) throw new Error('Payment link not found.');
+    if (link.status !== 'Active') throw new Error(`Payment link is already ${link.status.toLowerCase()}.`);
+    link.status = 'Cancelled';
+    persistStore();
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Loans',
+      action: 'PAYMENT_LINK_CANCELLED',
+      entity_ref: link.reference,
+      summary: `Cancelled payment link ${link.reference}.`,
+    });
+    res.json(link);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/pay/:reference', (req, res) => {
+  const reference = String(req.params.reference || '').trim();
+  const link = store.payment_links.find((item) => item.reference === reference);
+  if (!link) {
+    res.status(404).json({ error: 'Payment link not found.' });
+    return;
+  }
+  if (link.status === 'Active' && link.expires_at < todayIso()) {
+    link.status = 'Expired';
+  }
+  const loan = loans.getLoan(link.loan_id);
+  const client = loan ? store.clients.find((item) => item.id === loan.client_id) : null;
+  res.json({
+    reference: link.reference,
+    status: link.status,
+    amount: link.amount,
+    expires_at: link.expires_at,
+    loan_no: loan?.loan_no || '',
+    client_name: client ? `${client.first_name} ${client.last_name}` : '',
+  });
+});
 
 apiRouter.get('/repayments', requireAuth, requirePermission('Loans', 'view'), (req, res) => {
   res.json(
@@ -1118,6 +1970,50 @@ apiRouter.post('/bad-debts/:id/recoveries', requireAuth, requirePermission('Bad 
 // Portfolio Reports (All 17 Reports)
 // ---------------------------------------------------------------------
 
+
+apiRouter.put('/reports/ifrs9_ecl/config', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const updated = reports.updateIfrs9Config(req.body || {});
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'Accounting',
+      action: 'IFRS9_CONFIG_UPDATE',
+      entity_ref: 'IFRS9',
+      summary: 'Updated IFRS 9 ECL PD/LGD thresholds',
+    });
+    res.json(updated);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/reports/ifrs9_ecl/post-provision', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const monthKey = req.body?.month ? String(req.body.month) : undefined;
+    const today = new Date().toISOString().slice(0, 10);
+    let asOf = req.body?.as_of ? String(req.body.as_of) : today;
+    if (monthKey) {
+      const mEnd = reports.monthEndIso(monthKey);
+      asOf = mEnd > today ? today : mEnd;
+    }
+    const report = reports.ifrs9EclReport(asOf);
+    const intResult = accounting.postMonthlyInterestAccrual(asOf, report.accrued_interest, req.user!.id, monthKey);
+    const result = accounting.postIfrs9ProvisionAdjustment(asOf, report.totals.ecl_allowance, req.user!.id, monthKey);
+    if (intResult.posted || result.posted) {
+      audit.logAudit({
+        user_id: req.user!.id,
+        module: 'Accounting',
+        action: 'IFRS9_ECL_POST',
+        entity_ref: `IFRS9-${monthKey || asOf}`,
+        summary: `Posted IFRS 9 monthly accrual (${intResult.new_accrued}) & ECL allowance (${result.new_allowance}) as of ${asOf}`,
+      });
+    }
+    res.json({ ...result, interest_accrual: intResult, report: reports.ifrs9EclReport(asOf) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
 apiRouter.get('/reports/:type', requireAuth, requirePermission('Reports', 'view'), (req, res) => {
   try {
     const type = String(req.params.type);
@@ -1162,6 +2058,10 @@ apiRouter.get('/reports/:type', requireAuth, requirePermission('Reports', 'view'
         return res.json(reports.rolloverFeeReport(dateFrom, dateTo));
       case 'location_summary':
         return res.json(reports.locationActivitySummary(period, dateFrom, dateTo));
+      case 'ifrs9_ecl':
+        return res.json(reports.ifrs9EclReport(asOf));
+      case 'maturity_profile':
+        return res.json(reports.maturityProfileReport(asOf));
       default:
         return res.status(404).json({ error: `Unknown report type: ${type}` });
     }
@@ -1178,6 +2078,16 @@ apiRouter.get('/accounting/accounts', requireAuth, (_req, res) => {
   res.json(accounting.listAccounts());
 });
 
+apiRouter.get('/accounting/accounts/next-code', requireAuth, (req, res) => {
+  try {
+    const type = accounting.ACCOUNT_TYPES.find((candidate) => candidate === String(req.query.type));
+    if (!type) throw new Error(`Type must be one of: ${accounting.ACCOUNT_TYPES.join(', ')}.`);
+    res.json({ code: nextGLCode(type) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
 apiRouter.get('/accounting/accounts/:code/ledger', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
   try {
     const df = req.query.date_from ? String(req.query.date_from) : undefined;
@@ -1191,14 +2101,7 @@ apiRouter.get('/accounting/accounts/:code/ledger', requireAuth, requirePermissio
 apiRouter.post('/accounting/accounts', requireAuth, requireAdmin, (req, res) => {
   try {
     const b = req.body || {};
-    const id = accounting.createAccount(
-      nextGLCode(b.type),
-      b.name,
-      b.type,
-      Boolean(b.is_control),
-      null,
-      b.balance_sheet_classification
-    );
+    const id = accounting.createAccount(b.code, b.name, b.type, Boolean(b.is_control));
     res.json(accounting.getAccount(id));
   } catch (err) {
     handleError(res, err);
@@ -1247,31 +2150,6 @@ apiRouter.post('/accounting/quick-posting', requireAuth, requirePermission('Acco
 apiRouter.post('/accounting/journal-entry', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
   try {
     const b = req.body || {};
-    if (Array.isArray(b.entries)) {
-      const entries = b.entries.map((entry: any) => ({
-        entry_date: String(entry.entry_date || ''),
-        description: String(entry.description || ''),
-        reference: entry.reference ? String(entry.reference) : null,
-        location: entry.location ? String(entry.location) : null,
-        lines: (Array.isArray(entry.lines) ? entry.lines : []).map((line: any) => ({
-          account: line.account,
-          debit: b._in_cents ? roundCents(line.debit || 0) : toCents(line.debit || 0),
-          credit: b._in_cents ? roundCents(line.credit || 0) : toCents(line.credit || 0),
-          memo: line.memo || null,
-        })),
-      }));
-      const batchName = String(b.batch_name || '').trim();
-      const ids = accounting.postManualJournalBatch({ entries, batch_name: batchName, user_id: req.user!.id });
-      ids.forEach((id: number, index: number) => audit.logAudit({
-        user_id: req.user!.id,
-        module: 'Accounting',
-        action: 'MANUAL_JOURNAL',
-        entity_ref: `JE-${id}`,
-        summary: `Posted manual journal entry in batch "${batchName}": ${entries[index].description}`,
-      }));
-      res.json({ journal_ids: ids, count: ids.length });
-      return;
-    }
     const lines = (Array.isArray(b.lines) ? b.lines : []).map((l: any) => ({
       account: l.account,
       debit: b._in_cents ? roundCents(l.debit || 0) : toCents(l.debit || 0),
@@ -1281,7 +2159,6 @@ apiRouter.post('/accounting/journal-entry', requireAuth, requirePermission('Acco
     const id = accounting.postManualJournal({
       entry_date: b.entry_date,
       description: b.description,
-      batch_name: b.batch_name ? String(b.batch_name) : null,
       lines,
       reference: b.reference || null,
       user_id: req.user!.id,
@@ -1376,38 +2253,11 @@ apiRouter.get('/financials/cash-flow', requireAuth, requirePermission('Accountin
   );
 });
 
-apiRouter.get('/financials/ifrs9-ecl', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
-  res.json(ecl.ifrs9ECL(req.query.as_of ? String(req.query.as_of) : undefined));
-});
-
-apiRouter.put('/financials/ifrs9-ecl/policy', requireAuth, requireAdmin, (req, res) => {
+apiRouter.post('/financials/close-period', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
   try {
-    const policy = ecl.saveECLPolicy(req.body || {});
-    audit.logAudit({
-      user_id: (req as AuthedRequest).user!.id,
-      module: 'Accounting',
-      action: 'UPDATE_IFRS9_ECL_POLICY',
-      entity_ref: 'IFRS9-ECL',
-      summary: `Updated ECL stage thresholds, PD/LGD assumptions, and ${policy.scenarios.length} forecast scenario(s).`,
-    });
-    res.json(policy);
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-apiRouter.post('/financials/year-end-close', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
-  try {
-    const year = Number(req.body?.year);
-    const result = financials.closeYearToRetainedEarnings(year, req.user!.id);
-    audit.logAudit({
-      user_id: req.user!.id,
-      module: 'Accounting',
-      action: 'YEAR_END_CLOSE',
-      entity_ref: `YEAR-${year}`,
-      summary: `Closed financial year ${year} to Retained Earnings (net income ${result.net_income}).`,
-    });
-    res.json(result);
+    const { date_from, date_to } = req.body || {};
+    if (!date_from || !date_to) throw new Error('date_from and date_to are required.');
+    res.json(financials.closePeriodToProfitAndLoss(date_from, date_to, req.user!.id));
   } catch (err) {
     handleError(res, err);
   }
@@ -1871,16 +2721,19 @@ apiRouter.get('/payroll/leave/summary', requireAuth, requirePermission('Payroll'
     const leaveTypes = payroll.listLeaveTypes(true);
     const rows = payroll.listEmployees(true).flatMap((emp) =>
       leaveTypes.map((lt) => {
-        const ob = payroll.getOpeningBalance(emp.id, lt.id);
+        const brk = payroll.leaveBreakdownAsOf(emp.id, lt.id, asOf);
         return {
           employee_id: emp.id,
           employee_no: emp.employee_no,
           employee_name: `${emp.first_name} ${emp.last_name}`,
           leave_type_id: lt.id,
           leave_type: lt.name,
-          opening_balance: ob.opening_balance,
-          as_of_date: ob.as_of_date,
-          current_balance: payroll.leaveBalanceAsOf(emp.id, lt.id, asOf),
+          accrual_rate: lt.accrual_days_per_month,
+          opening_balance: brk.opening_balance,
+          as_of_date: brk.as_of_date,
+          accrued_days: brk.accrued_days,
+          taken_days: brk.taken_days,
+          current_balance: brk.current_balance,
         };
       })
     );
@@ -1916,9 +2769,10 @@ apiRouter.post('/users', requireAuth, requireAdmin, (req: AuthedRequest, res) =>
     if (!ROLES.includes(role as any)) {
       throw new Error(`Invalid role. Must be one of: ${ROLES.join(', ')}`);
     }
-    if (!username || !fullName || password.length < MIN_PASSWORD_LENGTH) {
-      throw new Error(`Username, full name, and password (min ${MIN_PASSWORD_LENGTH} chars) are required.`);
+    if (!username || !fullName) {
+      throw new Error('Username and full name are required.');
     }
+    validatePasswordStrength(password, 'Password');
     if (store.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
       throw new Error(`Username '${username}' already exists.`);
     }
@@ -1979,9 +2833,7 @@ apiRouter.put('/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res)
       }
     }
     if (b.password) {
-      if (String(b.password).length < MIN_PASSWORD_LENGTH) {
-        throw new Error(`Password reset must be at least ${MIN_PASSWORD_LENGTH} characters.`);
-      }
+      validatePasswordStrength(String(b.password), 'Password reset');
       const { hash, salt } = hashSecret(String(b.password));
       user.password_hash = hash;
       user.salt = salt;
@@ -2041,6 +2893,7 @@ apiRouter.get('/settings/products', requireAuth, (req, res) => {
 apiRouter.post('/settings/products', requireAuth, requireAdmin, (req, res) => {
   try {
     const id = settings.createLoanProduct(req.body || {});
+    persistStore();
     res.json(settings.getLoanProduct(id));
   } catch (err) {
     handleError(res, err);
@@ -2050,6 +2903,7 @@ apiRouter.post('/settings/products', requireAuth, requireAdmin, (req, res) => {
 apiRouter.put('/settings/products/:id', requireAuth, requireAdmin, (req, res) => {
   try {
     settings.updateLoanProduct(Number(req.params.id), req.body || {});
+    persistStore();
     res.json(settings.getLoanProduct(Number(req.params.id)));
   } catch (err) {
     handleError(res, err);
@@ -2354,11 +3208,24 @@ apiRouter.post('/assets/:id/dispose', requireAuth, requirePermission('Fixed Asse
 
 apiRouter.get('/treasury/overview', requireAuth, requirePermission('Treasury', 'view'), (req, res) => {
   const accCode = req.query.account_code ? String(req.query.account_code) : undefined;
+  const paymentLinks = store.payment_links
+    .slice()
+    .sort((a, b) => b.id - a.id)
+    .map((link) => {
+      const loan = loans.getLoan(link.loan_id);
+      const client = loan ? store.clients.find((item) => item.id === loan.client_id) : null;
+      return {
+        ...link,
+        loan_no: loan?.loan_no || '',
+        client_name: client ? `${client.first_name} ${client.last_name}` : '',
+      };
+    });
   res.json({
     accounts: treasury.listTreasuryAccounts(),
     statements: treasury.listBankStatements(accCode),
     facilities: treasury.listFundingFacilities(),
     funding_transactions: [...store.funding_transactions].sort((a, b) => b.id - a.id),
+    payment_links: paymentLinks,
   });
 });
 
@@ -2430,14 +3297,53 @@ apiRouter.post('/treasury/statements', requireAuth, requirePermission('Treasury'
 apiRouter.post('/treasury/statements/auto-reconcile', requireAuth, requirePermission('Treasury', 'edit'), (req: AuthedRequest, res) => {
   try {
     const result = treasury.autoReconcile(req.body?.account_code);
+    let paymentMatchedCount = 0;
+    for (const line of store.bank_statement_lines) {
+      if (line.reconciled || line.direction !== 'inflow') continue;
+      if (req.body?.account_code && line.account_code !== String(req.body.account_code)) continue;
+      const searchText = `${line.reference || ''} ${line.description || ''}`.toUpperCase();
+      for (const link of store.payment_links) {
+        if (link.status !== 'Active') continue;
+        if (link.expires_at < todayIso()) {
+          link.status = 'Expired';
+          continue;
+        }
+        if (line.amount !== link.amount || !searchText.includes(link.reference.toUpperCase())) continue;
+        const repaymentId = loans.recordRepayment({
+          loan_id: link.loan_id,
+          amount: link.amount,
+          payment_date: line.tx_date,
+          method: 'Mobile Money',
+          reference: link.reference,
+          notes: `Reconciled from treasury statement line ${line.id}: ${line.description}`,
+          user_id: req.user!.id,
+        });
+        link.status = 'Paid';
+        link.paid_at = nowIso();
+        link.statement_line_id = line.id;
+        line.reconciled = 1;
+        line.matched_at = nowIso();
+        paymentMatchedCount += 1;
+        audit.logAudit({
+          user_id: req.user!.id,
+          module: 'Treasury',
+          action: 'PAYMENT_LINK_RECONCILED',
+          entity_ref: link.reference,
+          summary: `Matched statement line ${line.id} to payment link ${link.reference}; repayment ${repaymentId} posted.`,
+        });
+        break;
+      }
+    }
+    persistStore();
+    const matchedCount = result.matched_count + paymentMatchedCount;
     audit.logAudit({
       user_id: req.user!.id,
       module: 'Treasury',
       action: 'AUTO_RECONCILE',
       entity_ref: req.body?.account_code || 'ALL',
-      summary: `Auto-reconciled ${result.matched_count} bank statement items`,
+      summary: `Auto-reconciled ${matchedCount} bank statement items`,
     });
-    res.json(result);
+    res.json({ matched_count: matchedCount, payment_links_matched: paymentMatchedCount });
   } catch (err) {
     handleError(res, err);
   }
@@ -2629,4 +3535,83 @@ apiRouter.get('/audit', requireAuth, requirePermission('Audit', 'view'), (req, r
       search: req.query.search ? String(req.query.search) : undefined,
     }),
   });
+});
+
+
+apiRouter.get('/system/db-status', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ engine: getDbEngine(), path: DB_PATH });
+});
+
+apiRouter.get('/system/db-backup', requireAuth, requireAdmin, (_req, res) => {
+  try {
+    persistStore();
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+    res.download(DB_PATH, `microfinance-${stamp}.db`);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/system/backups', requireAuth, requireAdmin, (_req, res) => {
+  try {
+    res.json({
+      engine: getDbEngine(),
+      path: DB_PATH,
+      backup_dir: BACKUP_DIR,
+      backups: listBackups(),
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/system/backups', requireAuth, requireAdmin, (_req, res) => {
+  try {
+    persistStore();
+    const created = createBackupNow(30);
+    if (!created) {
+      return res.status(500).json({ error: 'Live database file could not be written for backup.' });
+    }
+    res.json({
+      engine: getDbEngine(),
+      path: DB_PATH,
+      backup_dir: BACKUP_DIR,
+      backups: listBackups(),
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/system/backups/:filename/download', requireAuth, requireAdmin, (req, res) => {
+  try {
+    const filePath = resolveBackupPath(String(req.params.filename));
+    res.download(filePath, String(req.params.filename));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/system/backups/:filename/restore', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const fname = String(req.params.filename);
+    await restoreBackupFile(fname, store);
+    audit.logAudit({
+      user_id: req.user!.id,
+      module: 'System',
+      action: 'DB_RESTORE',
+      entity_ref: fname,
+      summary: `Restored SQLite database from backup ${fname}`,
+    });
+    persistStore();
+    res.json({
+      ok: true,
+      engine: getDbEngine(),
+      path: DB_PATH,
+      backup_dir: BACKUP_DIR,
+      backups: listBackups(),
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
 });

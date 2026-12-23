@@ -97,11 +97,11 @@ export function updateCollateralStatus(
 export function collateralSummary() {
   const held = store.collaterals.filter((c) => c.status === 'Held');
   const totalHeldValue = held.reduce((s, c) => s + c.appraised_value, 0);
-  const pledgedLoanIds = new Set(held.map((c) => c.loan_id).filter((id): id is number => id !== null));
-  const totalPledgedExposure = Array.from(pledgedLoanIds).reduce(
-    (total, loanId) => total + loanModel.outstandingBalance(loanId).principal,
-    0
-  );
+  const pledgedLoanIds = new Set(held.flatMap((collateral) => collateral.loan_id ? [collateral.loan_id] : []));
+  const totalPledgedExposure = [...pledgedLoanIds].reduce((total, loanId) => {
+    if (!store.loans.some((loan) => loan.id === loanId)) return total;
+    return total + loanModel.outstandingBalance(loanId).principal;
+  }, 0);
   const repossessed = store.collaterals.filter((c) => c.status === 'Repossessed');
   return {
     total_items: store.collaterals.length,

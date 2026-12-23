@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { store, nextGLCode } from '../server/store.js';
 import { postJournal, UnbalancedEntryError, DuplicateJournalSourceError } from '../server/models/accounting.js';
 import { outstandingBalance } from '../server/models/loans.js';
+import { createLoanProduct, updateLoanProduct } from '../server/models/settings.js';
 
 test('GL codes remain four digits and use the account type range', () => {
   const original = store.accounts;
@@ -108,5 +109,40 @@ test('outstanding balance includes only the selected loan schedules', () => {
     assert.deepEqual(outstandingBalance(10), { principal: 60, interest: 15, penalty: 3, total: 78 });
   } finally {
     store.repayment_schedule = original;
+  }
+});
+
+test('loan products are validated and persisted in application state', () => {
+  const originalProducts = store.loan_products;
+  const originalCounters = store.counters;
+  store.loan_products = [];
+  store.counters = {};
+  try {
+    const id = createLoanProduct({
+      name: 'Weekly Business Loan',
+      interest_method: 'flat',
+      interest_rate: 12,
+      rate_period: 'month',
+      admin_fee_pct: 2,
+      application_fee_pct: 1,
+      penalty_pct: 5,
+      grace_period_days: 3,
+      repayment_frequency: 'weekly',
+      term_unit_label: 'weeks',
+      active: 1,
+    });
+
+    assert.equal(store.loan_products.length, 1);
+    assert.equal(store.loan_products[0].name, 'Weekly Business Loan');
+    assert.equal(store.loan_products[0].active, 1);
+
+    updateLoanProduct(id, { active: false, interest_rate: 15 });
+    assert.equal(store.loan_products[0].active, 0);
+    assert.equal(store.loan_products[0].interest_rate, 15);
+
+    assert.throws(() => createLoanProduct({ name: 'Invalid Rate', interest_rate: 101 }), /between 0% and 100%/);
+  } finally {
+    store.loan_products = originalProducts;
+    store.counters = originalCounters;
   }
 });

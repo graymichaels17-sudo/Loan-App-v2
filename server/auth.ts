@@ -20,10 +20,49 @@ export const ACTIONS = ['view', 'edit', 'delete', 'approve'] as const;
 export const ROLES: UserRole[] = ['admin', 'manager', 'loan_officer', 'teller', 'viewer'];
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const INACTIVITY_TIMEOUT_MS = 150 * 1000; // 2.5 minutes server grace (client locks at 2m)
+
+export function pruneExpiredSessions(now = Date.now()) {
+  for (const [tok, sess] of store.sessions.entries()) {
+    if (sess.expiresAt <= now || now - sess.lastSeenAt > INACTIVITY_TIMEOUT_MS) {
+      store.sessions.delete(tok);
+    }
+  }
+}
 const MAX_LOGIN_ATTEMPTS = 5;
+const MAX_IP_LOGIN_ATTEMPTS = 15;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const LOCKOUT_MS = 10 * 60 * 1000; // 10 minutes
-export const MIN_PASSWORD_LENGTH = 6;
+const MAX_RECOVERY_ATTEMPTS = 5;
+const MAX_RECOVERY_LOOKUPS = 10;
+const RECOVERY_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+export const MIN_PASSWORD_LENGTH = 8;
+
+const WEAK_PASSWORDS = new Set([
+  'admin123',
+  'password',
+  'password1',
+  'password123',
+  '12345678',
+  'qwerty123',
+  'letmein1',
+  'welcome1',
+]);
+
+export function validatePasswordStrength(password: string, fieldLabel = 'Password') {
+  if (!password || password.length < MIN_PASSWORD_LENGTH) {
+    throw new AuthError(`${fieldLabel} must be at least ${MIN_PASSWORD_LENGTH} characters.`, 400);
+  }
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+    throw new AuthError(
+      `${fieldLabel} must include at least one uppercase letter, one lowercase letter, and one number.`,
+      400
+    );
+  }
+  if (WEAK_PASSWORDS.has(password.toLowerCase())) {
+    throw new AuthError(`${fieldLabel} is too common or insecure. Please choose a stronger password.`, 400);
+  }
+}
 
 export class AuthError extends Error {
   status: number;
@@ -110,43 +149,102 @@ export function hasPermission(user: User | null | undefined, module: string, act
 }
 
 function attemptKey(username: string, ip?: string): string {
-  return `${username.toLowerCase()}::${ip || 'unknown'}`;
+  return `${username.trim().toLowerCase()}::${ip || 'unknown'}`;
 }
 
-export function checkLoginRateLimit(username: string, ip?: string) {
-  const key = attemptKey(username, ip);
-  const entry = store.login_attempts.get(key);
+function ipAttemptKey(ip?: string): string {
+  return `ip::${ip || 'unknown'}`;
+}
+
+function checkAttemptBucket(
+  map: Map<string, { count: number; firstAttemptAt: number; lockedUntil?: number }>,
+  key: string,
+  windowMs: number,
+  messagePrefix: string
+) {
+  const entry = map.get(key);
   if (!entry) return;
   const now = Date.now();
   if (entry.lockedUntil && entry.lockedUntil > now) {
     const secs = Math.ceil((entry.lockedUntil - now) / 1000);
-    throw new AuthError(
-      `Too many failed sign-in attempts. Please wait ${secs} seconds before trying again.`,
-      429
-    );
+    throw new AuthError(`${messagePrefix} Please wait ${secs} seconds before trying again.`, 429);
   }
-  if (now - entry.firstAttemptAt > ATTEMPT_WINDOW_MS) {
-    store.login_attempts.delete(key);
+  if (now - entry.firstAttemptAt > windowMs) {
+    map.delete(key);
   }
 }
 
-export function recordFailedLogin(username: string, ip?: string) {
-  const key = attemptKey(username, ip);
+function recordAttemptBucket(
+  map: Map<string, { count: number; firstAttemptAt: number; lockedUntil?: number }>,
+  key: string,
+  maxAttempts: number,
+  windowMs: number,
+  lockoutMs: number
+) {
   const now = Date.now();
-  const prev = store.login_attempts.get(key);
-  if (!prev || now - prev.firstAttemptAt > ATTEMPT_WINDOW_MS) {
-    store.login_attempts.set(key, { count: 1, firstAttemptAt: now });
+  const prev = map.get(key);
+  if (!prev || now - prev.firstAttemptAt > windowMs) {
+    map.set(key, { count: 1, firstAttemptAt: now });
     return;
   }
   const nextCount = prev.count + 1;
   prev.count = nextCount;
-  if (nextCount >= MAX_LOGIN_ATTEMPTS) {
-    prev.lockedUntil = now + LOCKOUT_MS;
+  if (nextCount >= maxAttempts) {
+    prev.lockedUntil = now + lockoutMs;
   }
+}
+
+export function checkLoginRateLimit(username: string, ip?: string) {
+  checkAttemptBucket(
+    store.login_attempts,
+    ipAttemptKey(ip),
+    ATTEMPT_WINDOW_MS,
+    'Too many failed sign-in attempts from this network.'
+  );
+  checkAttemptBucket(
+    store.login_attempts,
+    attemptKey(username, ip),
+    ATTEMPT_WINDOW_MS,
+    'Too many failed sign-in attempts.'
+  );
+}
+
+export function recordFailedLogin(username: string, ip?: string) {
+  recordAttemptBucket(
+    store.login_attempts,
+    attemptKey(username, ip),
+    MAX_LOGIN_ATTEMPTS,
+    ATTEMPT_WINDOW_MS,
+    LOCKOUT_MS
+  );
+  recordAttemptBucket(
+    store.login_attempts,
+    ipAttemptKey(ip),
+    MAX_IP_LOGIN_ATTEMPTS,
+    ATTEMPT_WINDOW_MS,
+    RECOVERY_LOCKOUT_MS
+  );
 }
 
 export function clearLoginAttempts(username: string, ip?: string) {
   store.login_attempts.delete(attemptKey(username, ip));
+}
+
+export function checkRecoveryLookupRateLimit(ip?: string) {
+  const key = `lookup::${ip || 'unknown'}`;
+  checkAttemptBucket(
+    store.recovery_attempts,
+    key,
+    ATTEMPT_WINDOW_MS,
+    'Too many recovery lookups from this network.'
+  );
+  recordAttemptBucket(
+    store.recovery_attempts,
+    key,
+    MAX_RECOVERY_LOOKUPS,
+    ATTEMPT_WINDOW_MS,
+    RECOVERY_LOCKOUT_MS
+  );
 }
 
 export function loginUser(
@@ -163,9 +261,20 @@ export function loginUser(
     throw new AuthError('Invalid username or password.', 401);
   }
   clearLoginAttempts(username, meta?.ip);
+  const now = Date.now();
+  pruneExpiredSessions(now);
+  for (const [tok, sess] of store.sessions.entries()) {
+    if (sess.userId !== user.id) {
+      const activeUser = store.users.find((u) => u.id === sess.userId);
+      throw new AuthError(
+        `Another user (${activeUser?.username || 'another account'}) is currently signed in. Only one user can use the system at a time until they sign out or become inactive.`,
+        409
+      );
+    }
+    store.sessions.delete(tok);
+  }
   user.last_login = nowIso();
   const token = crypto.randomBytes(32).toString('hex');
-  const now = Date.now();
   store.sessions.set(token, {
     userId: user.id,
     createdAt: now,
@@ -247,7 +356,7 @@ export function getUserFromRequest(req: Request): User | null {
   const session = store.sessions.get(token);
   if (!session) return null;
   const now = Date.now();
-  if (session.expiresAt <= now) {
+  if (session.expiresAt <= now || now - session.lastSeenAt > INACTIVITY_TIMEOUT_MS) {
     store.sessions.delete(token);
     return null;
   }
@@ -285,22 +394,74 @@ export function getSecurityQuestion(username: string): string | null {
   return user.security_question;
 }
 
-export function resetPasswordWithSecurityAnswer(username: string, answer: string, newPassword: string) {
-  if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH) {
-    throw new AuthError(`New password must be at least ${MIN_PASSWORD_LENGTH} characters.`, 400);
-  }
+export function resetPasswordWithSecurityAnswer(
+  username: string,
+  answer: string,
+  newPassword: string,
+  ip?: string
+) {
+  const userKey = `reset::${attemptKey(username, ip)}`;
+  const ipKey = `reset_ip::${ip || 'unknown'}`;
+  checkAttemptBucket(
+    store.recovery_attempts,
+    ipKey,
+    ATTEMPT_WINDOW_MS,
+    'Too many password recovery attempts from this network.'
+  );
+  checkAttemptBucket(
+    store.recovery_attempts,
+    userKey,
+    ATTEMPT_WINDOW_MS,
+    'Too many failed security question attempts.'
+  );
+
+  validatePasswordStrength(newPassword, 'New password');
+
   const user = store.users.find(
-    (u) => u.username.toLowerCase() === username.toLowerCase() && u.active === 1
+    (u) => u.username.toLowerCase() === username.trim().toLowerCase() && u.active === 1
   );
   if (!user || !user.security_answer_hash || !user.security_answer_salt) {
+    recordAttemptBucket(
+      store.recovery_attempts,
+      userKey,
+      MAX_RECOVERY_ATTEMPTS,
+      ATTEMPT_WINDOW_MS,
+      RECOVERY_LOCKOUT_MS
+    );
+    recordAttemptBucket(
+      store.recovery_attempts,
+      ipKey,
+      MAX_RECOVERY_LOOKUPS,
+      ATTEMPT_WINDOW_MS,
+      RECOVERY_LOCKOUT_MS
+    );
     throw new AuthError(
-      'No recovery question is set up for this account. Ask an administrator to reset your password instead.',
+      'Unable to verify recovery details for this account. Ask an administrator to reset your password.',
       400
     );
   }
   if (!verifySecret((answer || '').trim().toLowerCase(), user.security_answer_hash, user.security_answer_salt)) {
+    recordAttemptBucket(
+      store.recovery_attempts,
+      userKey,
+      MAX_RECOVERY_ATTEMPTS,
+      ATTEMPT_WINDOW_MS,
+      RECOVERY_LOCKOUT_MS
+    );
+    recordAttemptBucket(
+      store.recovery_attempts,
+      ipKey,
+      MAX_RECOVERY_LOOKUPS,
+      ATTEMPT_WINDOW_MS,
+      RECOVERY_LOCKOUT_MS
+    );
     throw new AuthError("That answer doesn't match our records.", 401);
   }
+  if (verifySecret(newPassword, user.password_hash, user.salt)) {
+    throw new AuthError('New password must differ from your current password.', 400);
+  }
+  store.recovery_attempts.delete(userKey);
+  clearLoginAttempts(user.username, ip);
   const { hash, salt } = hashSecret(newPassword);
   user.password_hash = hash;
   user.salt = salt;
@@ -318,9 +479,7 @@ export function changePassword(
   if (!verifySecret(currentPassword, user.password_hash, user.salt)) {
     throw new AuthError('Current password is incorrect.', 401);
   }
-  if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH) {
-    throw new AuthError(`New password must be at least ${MIN_PASSWORD_LENGTH} characters.`, 400);
-  }
+  validatePasswordStrength(newPassword, 'New password');
   if (newPassword === currentPassword) {
     throw new AuthError('New password must differ from your current password.', 400);
   }

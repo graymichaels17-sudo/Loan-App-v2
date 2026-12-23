@@ -321,7 +321,6 @@ export function getLoan(loanId: number) {
   if (!l) return undefined;
   const c = store.clients.find((x) => x.id === l.client_id);
   const appFee = store.fees.find((f) => f.loan_id === l.id && f.fee_type === 'Application');
-  const staffNames = getLoanStaffNames(l);
   return {
     ...l,
     first_name: c?.first_name || '',
@@ -330,23 +329,6 @@ export function getLoan(loanId: number) {
     location: c?.location || '',
     phone: c?.phone || '',
     application_fee: appFee?.amount || 0,
-    ...staffNames,
-  };
-}
-
-function getLoanStaffNames(loan: Loan) {
-  const userName = (userId: number | null) => {
-    if (userId === null) return '';
-    const user = store.users.find((u) => u.id === userId);
-    return user?.username || '';
-  };
-  const latestDisbursement = store.disbursements
-    .filter((item) => item.loan_id === loan.id)
-    .sort((a, b) => b.id - a.id)[0];
-  return {
-    entered_by_name: userName(loan.created_by),
-    approved_by_name: userName(loan.approved_by),
-    disbursed_by_name: userName(latestDisbursement?.disbursed_by ?? null),
   };
 }
 
@@ -377,6 +359,30 @@ export function outstandingBalance(loanId: number) {
   };
 }
 
+export function computeMaturityProfile(
+  disbursementDate?: string | null,
+  maturityDate?: string | null,
+  status?: string,
+  asOfDate = todayIso()
+): { days_to_maturity: number | null; maturity_bucket: string } {
+  if (!disbursementDate || !maturityDate) {
+    return { days_to_maturity: null, maturity_bucket: 'Pending Disbursement' };
+  }
+  const toUtcMs = (iso: string) => {
+    const [y, m, d] = iso.slice(0, 10).split('-').map(Number);
+    return Date.UTC(y || 1970, (m || 1) - 1, d || 1);
+  };
+  const days = Math.round((toUtcMs(maturityDate) - toUtcMs(asOfDate)) / 86400000);
+  if (status === 'Closed') return { days_to_maturity: days, maturity_bucket: 'Settled' };
+  if (status === 'Written Off') return { days_to_maturity: days, maturity_bucket: 'Written Off' };
+  if (days < 0) return { days_to_maturity: days, maturity_bucket: 'Past Maturity' };
+  if (days <= 30) return { days_to_maturity: days, maturity_bucket: '0-30 Days' };
+  if (days <= 60) return { days_to_maturity: days, maturity_bucket: '31-60 Days' };
+  if (days <= 90) return { days_to_maturity: days, maturity_bucket: '61-90 Days' };
+  if (days <= 180) return { days_to_maturity: days, maturity_bucket: '91-180 Days' };
+  return { days_to_maturity: days, maturity_bucket: '180+ Days' };
+}
+
 export function listLoans(opts?: { status?: string; approval_status?: string; only_with_balance?: boolean }) {
   const clientMap = new Map(store.clients.map((c) => [c.id, c]));
   return store.loans
@@ -389,8 +395,18 @@ export function listLoans(opts?: { status?: string; approval_status?: string; on
     .sort((a, b) => b.id - a.id)
     .map((l) => {
       const c = clientMap.get(l.client_id);
-      const bal = outstandingBalance(l.id);
+      const isDisbursed = Boolean(l.disbursement_date);
+      const bal = isDisbursed ? outstandingBalance(l.id) : { principal: 0, interest: 0, penalty: 0, total: 0 };
       const appFee = store.fees.find((f) => f.loan_id === l.id && f.fee_type === 'Application');
+      const sched = store.repayment_schedule.filter((rs) => rs.loan_id === l.id);
+      const interestCharged = roundCents(sched.reduce((s, r) => s + (r.interest_due || 0), 0));
+      const penaltiesCharged = roundCents(sched.reduce((s, r) => s + (r.penalty_charged || 0), 0));
+      const repPaid = roundCents(
+        store.repayments
+          .filter((r) => r.loan_id === l.id)
+          .reduce((s, r) => s + r.amount, 0)
+      );
+      const mat = computeMaturityProfile(l.disbursement_date, l.maturity_date, l.status);
       return {
         ...l,
         first_name: c?.first_name || '',
@@ -398,9 +414,14 @@ export function listLoans(opts?: { status?: string; approval_status?: string; on
         client_no: c?.client_no || '',
         location: c?.location || '',
         phone: c?.phone || '',
+        disbursed_principal: isDisbursed ? l.principal : 0,
+        interest_charged: interestCharged,
+        fees_charged: penaltiesCharged,
+        total_paid: repPaid,
         outstanding_balance: bal.total,
         application_fee: appFee?.amount || 0,
-        ...getLoanStaffNames(l),
+        days_to_maturity: mat.days_to_maturity,
+        maturity_bucket: mat.maturity_bucket,
       };
     });
 }
@@ -451,20 +472,6 @@ export function generateAmortisationSchedule(loanId: number) {
 
   if (sched.length > 0) {
     loan.maturity_date = sched[sched.length - 1].due_date;
-  }
-}
-
-function regenerateSchedulePreservingPenalties(loanId: number) {
-  const previousPenalties = new Map(
-    store.repayment_schedule
-      .filter((row) => row.loan_id === loanId && row.penalty_charged > 0)
-      .map((row) => [row.installment_no, row.penalty_charged])
-  );
-  generateAmortisationSchedule(loanId);
-  for (const row of store.repayment_schedule) {
-    if (row.loan_id !== loanId) continue;
-    row.penalty_charged = previousPenalties.get(row.installment_no) || 0;
-    row.status = row.due_date < todayIso() ? 'Overdue' : 'Pending';
   }
 }
 
@@ -836,16 +843,12 @@ export function allocatePayment(
   return allocateStandard(loanId, amount);
 }
 
-export function recomputeLoanRepayments(
-  loanId: number,
-  userId: number | null = null,
-  scheduleAlreadyRebuilt = false
-) {
+export function recomputeLoanRepayments(loanId: number, userId: number | null = null) {
   const loan = store.loans.find((l) => l.id === loanId);
   if (!loan) return;
 
   if (loan.interest_method === 'interest_only_balloon') {
-    if (!scheduleAlreadyRebuilt) regenerateSchedulePreservingPenalties(loanId);
+    generateAmortisationSchedule(loanId);
   } else {
     const today = todayIso();
     for (const rs of store.repayment_schedule) {
@@ -893,16 +896,6 @@ export function rebuildScheduleAndReapplyRepayments(
   const hadPrincipalOrDateChange =
     (newData.principal !== undefined && roundCents(newData.principal) !== loan.principal) ||
     (newData.disbursement_date !== undefined && newData.disbursement_date !== loan.disbursement_date);
-  const scheduleInputsSupplied =
-    newData.principal !== undefined ||
-    newData.interest_rate !== undefined ||
-    newData.interest_method !== undefined ||
-    newData.rate_period !== undefined ||
-    newData.term_months !== undefined ||
-    newData.repayment_frequency !== undefined ||
-    newData.disbursement_date !== undefined ||
-    newData.phase2_term_months !== undefined ||
-    newData.phase2_frequency !== undefined;
 
   if (newData.principal !== undefined) loan.principal = roundCents(newData.principal);
   if (newData.interest_rate !== undefined) loan.interest_rate = Number(newData.interest_rate);
@@ -916,9 +909,6 @@ export function rebuildScheduleAndReapplyRepayments(
   if (newData.phase2_frequency !== undefined) loan.phase2_frequency = newData.phase2_frequency;
   if (newData.purpose !== undefined) loan.purpose = newData.purpose;
   if (newData.collateral !== undefined) loan.collateral = newData.collateral;
-
-  const scheduleRebuilt = scheduleInputsSupplied && loan.status !== 'RolledOver';
-  if (scheduleRebuilt) regenerateSchedulePreservingPenalties(loanId);
 
   if (hadPrincipalOrDateChange) {
     const disb = store.disbursements.find((d) => d.loan_id === loanId);
@@ -946,7 +936,7 @@ export function rebuildScheduleAndReapplyRepayments(
     }
   }
 
-  recomputeLoanRepayments(loanId, userId, scheduleRebuilt);
+  recomputeLoanRepayments(loanId, userId);
   const fresh = getAmortisationSchedule(loanId);
   loan.capitalized_interest = roundCents(fresh.reduce((s, r) => s + r.interest_due, 0));
 }

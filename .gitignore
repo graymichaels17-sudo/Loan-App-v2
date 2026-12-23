@@ -16,6 +16,12 @@ env/
 build/
 dist/
 *.spec.bak
+node_modules/
+
+# Local environment secrets
+.env
+.env.*
+!.env.example
 
 # Local editor settings
 .vscode/
@@ -23,12 +29,3 @@ dist/
 # OS files
 .DS_Store
 Thumbs.db
-
-# Dependencies and local environment secrets
-node_modules/
-.env
-.env.*
-
-# Runtime database files
-microfinance.db
-microfinance.db-*

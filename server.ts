@@ -3,13 +3,41 @@ import cookieParser from 'cookie-parser';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { apiRouter } from './server/routes.js';
+import { initDatabase, DB_PATH, runDailyBackupIfNeeded } from './server/db.js';
+import { runMonthlyEclAutoPostIfDue } from './server/models/reports.js';
 import { initStore, persistStore } from './server/store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
-  initStore();
+  const dbEngine = await initDatabase();
+  initStore(true);
+  console.log(`Database ready (${dbEngine}) at ${DB_PATH}`);
+  try {
+    const initialBackup = runDailyBackupIfNeeded(30);
+    if (initialBackup) console.log(`Daily backup created at ${initialBackup}`);
+    if (runMonthlyEclAutoPostIfDue()) {
+      persistStore();
+      console.log('Auto-posted prior month IFRS 9 ECL adjustment');
+    }
+  } catch (err) {
+    console.warn('Initial daily backup skipped:', err);
+  }
+  const backupTimer = setInterval(() => {
+    try {
+      persistStore();
+      const created = runDailyBackupIfNeeded(30);
+      if (created) console.log(`Daily backup created at ${created}`);
+      if (runMonthlyEclAutoPostIfDue()) {
+        persistStore();
+        console.log('Auto-posted prior month IFRS 9 ECL adjustment');
+      }
+    } catch (err) {
+      console.warn('Scheduled daily backup failed:', err);
+    }
+  }, 60 * 60 * 1000);
+  backupTimer.unref();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -60,10 +88,19 @@ async function startServer() {
     res.json({ status: 'ok' });
   });
 
-  // Persist changes made by API handlers before the response is considered complete.
+  // Automatically persist every successful API mutation to SQLite
   app.use('/api', (req, res, next) => {
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
-      res.once('finish', persistStore);
+    const method = req.method.toUpperCase();
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      res.on('finish', () => {
+        if (res.statusCode < 400) {
+          try {
+            persistStore();
+          } catch (err) {
+            console.error('Failed persisting store to SQLite:', err);
+          }
+        }
+      });
     }
     next();
   });
@@ -90,6 +127,17 @@ async function startServer() {
   app.listen(port, '0.0.0.0', () => {
     console.log(`Microfinance Manager server listening on http://0.0.0.0:${port}`);
   });
+
+  const gracefulFlush = () => {
+    try {
+      persistStore();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  };
+  process.on('SIGINT', gracefulFlush);
+  process.on('SIGTERM', gracefulFlush);
 }
 
 startServer().catch((err) => {

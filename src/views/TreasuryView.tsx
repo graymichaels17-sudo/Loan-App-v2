@@ -22,6 +22,7 @@ export function TreasuryView({
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
 }) {
   const canEdit = canPerm(perms, user.role, 'Treasury', 'edit');
+  const canManagePaymentLinks = canPerm(perms, user.role, 'Loans', 'edit');
 
   const [tab, setTab] = useState('accounts');
   const [loading, setLoading] = useState(true);
@@ -29,6 +30,14 @@ export function TreasuryView({
   const [statements, setStatements] = useState<any[]>([]);
   const [facilities, setFacilities] = useState<any[]>([]);
   const [fundingTxs, setFundingTxs] = useState<any[]>([]);
+  const [paymentLinks, setPaymentLinks] = useState<any[]>([]);
+  const [activeLoans, setActiveLoans] = useState<any[]>([]);
+  const [linkModal, setLinkModal] = useState(false);
+  const [linkForm, setLinkForm] = useState({
+    loan_id: '',
+    amount: '',
+    expires_at: todayStr(),
+  });
 
   const [transferModal, setTransferModal] = useState(false);
   const [transferForm, setTransferForm] = useState({
@@ -81,11 +90,15 @@ export function TreasuryView({
         statements: any[];
         facilities: any[];
         funding_transactions: any[];
+        payment_links?: any[];
       }>('/api/treasury/overview');
       setAccounts(res.accounts || []);
       setStatements(res.statements || []);
       setFacilities(res.facilities || []);
       setFundingTxs(res.funding_transactions || []);
+      setPaymentLinks(res.payment_links || []);
+      const loanRes = await apiFetch<any[]>('/api/loans?status=Active');
+      setActiveLoans(loanRes || []);
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Failed to load treasury module');
     } finally {
@@ -147,6 +160,32 @@ export function TreasuryView({
       loadAll();
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Auto-reconciliation failed');
+    }
+  };
+
+  const handleCreatePaymentLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const link = await apiFetch<any>('/api/payment-links', {
+        method: 'POST',
+        json: { ...linkForm, loan_id: Number(linkForm.loan_id) },
+      });
+      setLinkModal(false);
+      setLinkForm({ loan_id: '', amount: '', expires_at: todayStr() });
+      onToast('success', `Payment link ${link.reference} created.`);
+      loadAll();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Failed to create payment link');
+    }
+  };
+
+  const handleCancelPaymentLink = async (id: number) => {
+    try {
+      await apiFetch(`/api/payment-links/${id}/cancel`, { method: 'POST' });
+      onToast('success', 'Payment link cancelled.');
+      loadAll();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Failed to cancel payment link');
     }
   };
 
@@ -225,6 +264,14 @@ export function TreasuryView({
         </div>
         {canEdit && (
           <div className="flex flex-wrap items-center gap-2">
+            {canManagePaymentLinks && (
+              <button
+                onClick={() => setLinkModal(true)}
+                className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" /> Create Payment Link
+              </button>
+            )}
             <button
               onClick={() => setTransferModal(true)}
               className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-white dark:bg-[#0E1C2E] border border-slate-300 dark:border-[#1E3552] text-slate-700 dark:text-[#E6EEF8] hover:bg-slate-50 dark:hover:bg-[#14263D] whitespace-nowrap shrink-0"
@@ -270,6 +317,7 @@ export function TreasuryView({
         tabs={[
           { id: 'accounts', label: 'Cash & Bank Accounts' },
           { id: 'reconciliation', label: 'Bank Reconciliation', badge: unreconciledCount },
+          { id: 'payment_links', label: 'Payment Links', badge: paymentLinks.filter((link) => link.status === 'Active').length },
           { id: 'facilities', label: 'Funding & Capital Facilities', badge: facilities.length },
         ]}
         active={tab}
@@ -372,6 +420,50 @@ export function TreasuryView({
                 ]}
               />
             </div>
+          )}
+
+          {tab === 'payment_links' && (
+            <DataTable<any>
+              rows={paymentLinks}
+              rowKey={(row) => row.id}
+              searchPlaceholder="Search payment links..."
+              exportName="payment_links"
+              columns={[
+                { key: 'reference', label: 'Reference' },
+                { key: 'loan_no', label: 'Loan #' },
+                { key: 'client_name', label: 'Client' },
+                {
+                  key: 'amount',
+                  label: 'Amount',
+                  align: 'right',
+                  render: (row) => fmtMoney(row.amount),
+                  csvValue: (row) => (row.amount / 100).toFixed(2),
+                },
+                { key: 'expires_at', label: 'Expires' },
+                {
+                  key: 'status',
+                  label: 'Status',
+                  render: (row) => <StatusBadge status={row.status} />,
+                },
+                {
+                  key: 'paid_at',
+                  label: 'Paid',
+                  render: (row) => row.paid_at ? row.paid_at.replace('T', ' ').slice(0, 16) : '-',
+                },
+              ]}
+              actionsHeader="Action"
+              renderActions={(row) =>
+                row.status === 'Active' && canManagePaymentLinks ? (
+                  <button
+                    type="button"
+                    onClick={() => handleCancelPaymentLink(row.id)}
+                    className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline"
+                  >
+                    Cancel
+                  </button>
+                ) : null
+              }
+            />
           )}
 
           {tab === 'facilities' && (
@@ -486,6 +578,62 @@ export function TreasuryView({
           )}
         </>
       )}
+
+      <Modal
+        open={linkModal}
+        title="Create Loan Payment Link"
+        onClose={() => setLinkModal(false)}
+        widthClass="max-w-md"
+      >
+        <form onSubmit={handleCreatePaymentLink} className="space-y-4">
+          <div>
+            <label className={labelCls}>Active Loan *</label>
+            <select
+              value={linkForm.loan_id}
+              onChange={(e) => setLinkForm({ ...linkForm, loan_id: e.target.value })}
+              className={inputCls}
+              required
+            >
+              <option value="">Select a loan</option>
+              {activeLoans.map((loan) => (
+                <option key={loan.id} value={loan.id}>
+                  {loan.loan_no} — {loan.client_name || loan.client_no || 'Client'}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className={labelCls}>Amount *</label>
+              <MoneyInput
+                value={linkForm.amount}
+                onChange={(value) => setLinkForm({ ...linkForm, amount: value })}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Expiry Date *</label>
+              <input
+                type="date"
+                value={linkForm.expires_at}
+                onChange={(e) => setLinkForm({ ...linkForm, expires_at: e.target.value })}
+                className={inputCls}
+                required
+              />
+            </div>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            The generated reference can be included in a mobile-money or bank narration. Auto-reconciliation records and posts the matching repayment.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setLinkModal(false)} className="px-4 py-2 text-sm rounded-lg bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              Cancel
+            </button>
+            <button type="submit" className="px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 text-white">
+              Create Link
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Internal Transfer Modal */}
       <Modal

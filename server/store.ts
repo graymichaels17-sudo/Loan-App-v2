@@ -1,16 +1,12 @@
 import crypto from 'crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import { toCents } from './money.js';
+import { initDatabaseSync, loadStoreFromDb, saveStoreToDb } from './db.js';
 
 export type UserRole = 'admin' | 'manager' | 'loan_officer' | 'teller' | 'viewer';
 export type InterestMethod = 'flat' | 'reducing_balance' | 'interest_only_balloon' | 'interest_only_then_flat';
 export type RatePeriod = 'month' | 'year' | 'loan_term';
 export type RepaymentFrequency = 'weekly' | 'biweekly' | 'monthly';
 export type AccountType = 'Asset' | 'Liability' | 'Equity' | 'Income' | 'Expense';
-export type BalanceSheetClassification = 'Current' | 'Non-current' | null;
 
 export interface User {
   id: number;
@@ -232,7 +228,6 @@ export interface Account {
   code: string;
   name: string;
   type: AccountType;
-  balance_sheet_classification?: BalanceSheetClassification;
   parent_id: number | null;
   is_control: number;
 }
@@ -240,7 +235,6 @@ export interface Account {
 export interface JournalEntry {
   id: number;
   entry_date: string;
-  batch_name?: string | null;
   reference: string | null;
   source_type: string | null;
   source_id: number | null;
@@ -600,6 +594,117 @@ export interface AuditLog {
   created_at: string;
 }
 
+export interface BorrowerAccount {
+  id: number;
+  client_id: number;
+  username: string;
+  password_hash: string;
+  salt: string;
+  active: number;
+  created_at: string;
+  last_login: string | null;
+}
+
+export interface PaymentLink {
+  id: number;
+  loan_id: number;
+  amount: number;
+  reference: string;
+  status: 'Active' | 'Paid' | 'Expired' | 'Cancelled';
+  expires_at: string;
+  created_by: number | null;
+  created_at: string;
+  paid_at: string | null;
+  statement_line_id: number | null;
+}
+
+export interface LoanApplication {
+  id: number;
+  application_no: string;
+  status: 'Submitted' | 'Under Review' | 'Needs Information' | 'Approved' | 'Declined';
+  client_id: number | null;
+  first_name: string;
+  last_name: string;
+  national_id: string;
+  gender: 'Male' | 'Female' | 'Other' | '';
+  phone: string;
+  address: string;
+  location: string;
+  occupation: string;
+  average_income: number;
+  product_id: number | null;
+  requested_amount: number;
+  term_months: number;
+  repayment_frequency: 'weekly' | 'biweekly' | 'monthly';
+  purpose: string;
+  guarantor_name: string;
+  guarantor_phone: string;
+  guarantor_national_id: string;
+  collateral: string;
+  document_refs: string[];
+  review_notes: string;
+  reviewer_id: number | null;
+  converted_loan_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommunicationMessage {
+  id: number;
+  channel: 'SMS' | 'WhatsApp';
+  recipient_phone: string;
+  client_id: number | null;
+  loan_id: number | null;
+  template_key: string;
+  body: string;
+  status: 'Queued' | 'Sent' | 'Failed';
+  provider_message_id: string | null;
+  error: string | null;
+  created_by: number | null;
+  created_at: string;
+  sent_at: string | null;
+}
+
+export type ApprovalAction =
+  | 'loan_approval'
+  | 'loan_disbursement'
+  | 'bad_debt_writeoff'
+  | 'journal_entry'
+  | 'application_conversion';
+
+export interface ApprovalRequest {
+  id: number;
+  action: ApprovalAction;
+  entity_type: string;
+  entity_id: number;
+  entity_ref: string;
+  amount: number;
+  summary: string;
+  requested_by: number;
+  requested_at: string;
+  status: 'Pending' | 'Approved' | 'Rejected';
+  decided_by: number | null;
+  decided_at: string | null;
+  decision_notes: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface ComplianceAlert {
+  id: number;
+  severity: 'Low' | 'Medium' | 'High';
+  category: 'Duplicate Identity' | 'Duplicate Guarantor' | 'Rapid Applications' | 'Affordability' | 'Multiple Active Loans';
+  entity_type: 'Client' | 'Application';
+  entity_id: number;
+  entity_ref: string;
+  title: string;
+  detail: string;
+  status: 'Open' | 'Reviewed' | 'Cleared';
+  created_at: string;
+  reviewed_by: number | null;
+  reviewed_at: string | null;
+  review_notes: string | null;
+}
+
 export interface SessionRecord {
   userId: number;
   createdAt: number;
@@ -665,9 +770,17 @@ export interface DataStore {
   funding_transactions: FundingTransaction[];
   collaterals: Collateral[];
   audit_logs: AuditLog[];
+  payment_links: PaymentLink[];
+  communication_messages: CommunicationMessage[];
+  loan_applications: LoanApplication[];
+  approval_requests: ApprovalRequest[];
+  compliance_alerts: ComplianceAlert[];
+  borrower_accounts: BorrowerAccount[];
+  borrower_sessions: Map<string, { clientId: number; expiresAt: number }>;
   company_details: Record<string, string>;
   sessions: Map<string, SessionRecord>;
   login_attempts: Map<string, LoginAttemptState>;
+  recovery_attempts: Map<string, LoginAttemptState>;
   counters: Record<string, number>;
 }
 
@@ -699,6 +812,35 @@ export function nowIso(): string {
 export function nextId(table: string): number {
   store.counters[table] = (store.counters[table] || 0) + 1;
   return store.counters[table];
+}
+
+export function nextGLCode(type: AccountType): string {
+  const prefixByType: Record<AccountType, string> = {
+    Asset: '1',
+    Liability: '2',
+    Equity: '3',
+    Income: '4',
+    Expense: '5',
+  };
+  const prefix = prefixByType[type];
+  if (!prefix) throw new Error(`Unsupported account type '${type}'.`);
+
+  const firstCode = Number(`${prefix}000`);
+  const lastCode = Number(`${prefix}999`);
+  const usedCodes = store.accounts
+    .map((account) => account.code)
+    .filter((code) => new RegExp(`^${prefix}\\d{3}$`).test(code))
+    .map(Number);
+  const highestUsedCode = usedCodes.reduce((highest, code) => Math.max(highest, code), firstCode - 1);
+  let nextCode = highestUsedCode + 1;
+
+  while (nextCode <= lastCode && store.accounts.some((account) => account.code === String(nextCode))) {
+    nextCode += 1;
+  }
+  if (nextCode > lastCode) {
+    throw new Error(`No available four-digit GL codes remain for ${type} accounts.`);
+  }
+  return String(nextCode).padStart(4, '0');
 }
 
 export function nextSequenceNumber<T extends Record<string, any>>(
@@ -768,214 +910,35 @@ function createInitialStore(): DataStore {
     funding_transactions: [],
     collaterals: [],
     audit_logs: [],
+    payment_links: [],
+    communication_messages: [],
+    loan_applications: [],
+    approval_requests: [],
+    compliance_alerts: [],
+    borrower_accounts: [],
+    borrower_sessions: new Map(),
     company_details: {},
     sessions: new Map<string, SessionRecord>(),
     login_attempts: new Map<string, LoginAttemptState>(),
+    recovery_attempts: new Map<string, LoginAttemptState>(),
     counters: {},
   };
 }
 
 export const store: DataStore = createInitialStore();
 
-const GL_TYPE_PREFIX: Record<AccountType, string> = {
-  Asset: '1',
-  Liability: '2',
-  Equity: '3',
-  Income: '4',
-  Expense: '5',
-};
-
-export function nextGLCode(type: AccountType): string {
-  const prefix = GL_TYPE_PREFIX[type];
-  if (!prefix) throw new Error('Choose a valid GL account category before generating a code.');
-  const start = Number(`${prefix}000`);
-  const end = Number(`${prefix}999`);
-  const used = new Set(store.accounts.map((account) => account.code));
-  let candidate = Math.max(
-    start,
-    ...store.accounts
-      .filter((account) => /^\d{4}$/.test(account.code) && account.code.startsWith(prefix))
-      .map((account) => Number(account.code) + 1)
-  );
-  while (candidate <= end && used.has(String(candidate).padStart(4, '0'))) candidate += 1;
-  if (candidate > end) throw new Error(`No four-digit GL codes remain for ${type} accounts.`);
-  return String(candidate).padStart(4, '0');
-}
-
-const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const databasePath = path.resolve(projectDir, process.env.DATABASE_PATH || 'data/microfinance.db');
-const dataDir = path.dirname(databasePath);
-let database: DatabaseSync | undefined;
-const recordTables = Object.keys(store).filter((key) => Array.isArray(store[key as keyof DataStore]));
-const keyValueTables = ['company_details', 'accounting_settings', 'payroll_settings'] as const;
-
-function quoteIdentifier(identifier: string) {
-  if (!/^[a-z][a-z0-9_]*$/i.test(identifier)) throw new Error(`Invalid SQLite identifier: ${identifier}`);
-  return `"${identifier}"`;
-}
-
-function inferSqlType(value: unknown): string {
-  if (value === null || value === undefined) return 'BLOB';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'INTEGER' : 'REAL';
-  if (typeof value === 'bigint' || typeof value === 'boolean') return 'INTEGER';
-  if (Buffer.isBuffer(value)) return 'BLOB';
-  return 'TEXT';
-}
-
-function openDatabase() {
-  if (database) return database;
-  fs.mkdirSync(dataDir, { recursive: true });
-  database = new DatabaseSync(databasePath);
-  database.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-  for (const table of recordTables) {
-    if (table === 'budget_line_item_extras') {
-      database.exec(`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(table)} (line_item_id INTEGER NOT NULL, field_name TEXT NOT NULL, field_value TEXT, PRIMARY KEY (line_item_id, field_name))`);
-    } else {
-      database.exec(`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(table)} (id INTEGER PRIMARY KEY)`);
-    }
-  }
-  for (const table of keyValueTables) {
-    database.exec(`CREATE TABLE IF NOT EXISTS ${quoteIdentifier(table)} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
-  }
-  database.exec('CREATE TABLE IF NOT EXISTS sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL)');
-  return database;
-}
-
-export function closeStore() {
-  database?.close();
-  database = undefined;
-}
-
-function loadStore(): boolean {
-  const db = openDatabase();
-  const total = recordTables.reduce((sum, table) => {
-    return sum + Number((db.prepare(`SELECT COUNT(*) AS count FROM ${quoteIdentifier(table)}`).get() as { count: number }).count);
-  }, 0);
-
-  if (total === 0) {
-    const hasLegacyTable = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_state'").get()
-    );
-    const legacy = hasLegacyTable
-      ? db.prepare('SELECT payload FROM app_state WHERE id = 1').get() as { payload: string } | undefined
-      : undefined;
-    if (legacy) {
-      const saved = JSON.parse(legacy.payload) as Partial<DataStore>;
-      Object.assign(store, saved);
-      store.sessions = new Map();
-      store.login_attempts = new Map();
-      persistStore();
-      db.exec('DROP TABLE app_state');
-      return true;
-    }
-  }
-
-  for (const table of recordTables) {
-    const rows = db.prepare(`SELECT * FROM ${quoteIdentifier(table)}`).all();
-    (store as any)[table] = rows;
-  }
-  for (const table of keyValueTables) {
-    const rows = db.prepare(`SELECT key, value FROM ${quoteIdentifier(table)}`).all() as Array<{ key: string; value: string }>;
-    (store as any)[table] = Object.fromEntries(rows.map(({ key, value }) => [key, value]));
-  }
-  store.counters = Object.fromEntries(
-    (db.prepare('SELECT name, value FROM sequences').all() as Array<{ name: string; value: number }>).map(({ name, value }) => [name, value])
-  );
-  // Session tokens are intentionally not restored from disk after a restart.
-  store.sessions = new Map();
-  store.login_attempts = new Map();
-  return total > 0;
-}
-
 export function persistStore() {
-  const db = openDatabase();
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const table of recordTables) {
-      const rows = (store as any)[table] as Array<Record<string, unknown>>;
-      const quotedTable = quoteIdentifier(table);
-      const existing = db.prepare(`PRAGMA table_info(${quotedTable})`).all() as Array<{ name: string }>;
-      const columns = new Set(existing.map((column) => column.name));
-      for (const row of rows) {
-        for (const [key, value] of Object.entries(row)) {
-          if (!columns.has(key)) {
-            db.exec(`ALTER TABLE ${quotedTable} ADD COLUMN ${quoteIdentifier(key)} ${inferSqlType(value)}`);
-            columns.add(key);
-          }
-        }
-      }
-      for (const column of columns) {
-        if (column !== 'id' && column.endsWith('_id')) {
-          const indexName = quoteIdentifier(`idx_${table}_${column}`);
-          db.exec(`CREATE INDEX IF NOT EXISTS ${indexName} ON ${quotedTable} (${quoteIdentifier(column)})`);
-        }
-      }
-      const keys = Array.from(columns).filter((key) => key !== 'id' || table !== 'budget_line_item_extras');
-      const keyColumns = table === 'budget_line_item_extras' ? ['line_item_id', 'field_name'] : ['id'];
-      const updateColumns = keys.filter((key) => !keyColumns.includes(key));
-      const conflict = `(${keyColumns.map(quoteIdentifier).join(', ')})`;
-      const upsertSql = `INSERT INTO ${quotedTable} (${keys.map(quoteIdentifier).join(', ')}) VALUES (${keys.map(() => '?').join(', ')}) ON CONFLICT ${conflict} ${updateColumns.length ? `DO UPDATE SET ${updateColumns.map((key) => `${quoteIdentifier(key)} = excluded.${quoteIdentifier(key)}`).join(', ')}` : 'DO NOTHING'}`;
-      const upsert = db.prepare(upsertSql);
-      for (const row of rows) upsert.run(...keys.map((key) => (row as any)[key] ?? null));
-
-      if (table === 'budget_line_item_extras') {
-        const keep = new Set(rows.map((row) => `${row.line_item_id}\u0000${row.field_name}`));
-        const existingRows = db.prepare(`SELECT line_item_id, field_name FROM ${quotedTable}`).all() as Array<{ line_item_id: number; field_name: string }>;
-        const remove = db.prepare(`DELETE FROM ${quotedTable} WHERE line_item_id = ? AND field_name = ?`);
-        for (const row of existingRows) if (!keep.has(`${row.line_item_id}\u0000${row.field_name}`)) remove.run(row.line_item_id, row.field_name);
-      } else {
-        const keep = new Set(rows.map((row) => Number(row.id)));
-        const existingRows = db.prepare(`SELECT id FROM ${quotedTable}`).all() as Array<{ id: number }>;
-        const remove = db.prepare(`DELETE FROM ${quotedTable} WHERE id = ?`);
-        for (const row of existingRows) if (!keep.has(Number(row.id))) remove.run(row.id);
-      }
-    }
-
-    for (const table of keyValueTables) {
-      const quotedTable = quoteIdentifier(table);
-      const values = (store as any)[table] as Record<string, string>;
-      const upsert = db.prepare(`INSERT INTO ${quotedTable} (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
-      for (const [key, value] of Object.entries(values)) upsert.run(key, value);
-      const existingKeys = db.prepare(`SELECT key FROM ${quotedTable}`).all() as Array<{ key: string }>;
-      const remove = db.prepare(`DELETE FROM ${quotedTable} WHERE key = ?`);
-      const keys = new Set(Object.keys(values));
-      for (const { key } of existingKeys) if (!keys.has(key)) remove.run(key);
-    }
-
-    const upsertSequence = db.prepare('INSERT INTO sequences (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value');
-    for (const [name, value] of Object.entries(store.counters)) upsertSequence.run(name, value);
-    const existingSequences = db.prepare('SELECT name FROM sequences').all() as Array<{ name: string }>;
-    const removeSequence = db.prepare('DELETE FROM sequences WHERE name = ?');
-    const sequenceNames = new Set(Object.keys(store.counters));
-    for (const { name } of existingSequences) if (!sequenceNames.has(name)) removeSequence.run(name);
-    db.exec('DROP TABLE IF EXISTS app_state');
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+  saveStoreToDb(store);
 }
 
-export function initStore() {
-  const hasPersistedData = loadStore();
-  if (hasPersistedData) {
-    if (store.accounts.length > 0) {
-      let migrated = false;
-      for (const account of store.accounts) {
-        const expectedPrefix = GL_TYPE_PREFIX[account.type];
-        if (!/^\d{4}$/.test(account.code) || !account.code.startsWith(expectedPrefix)) {
-          account.code = nextGLCode(account.type);
-          migrated = true;
-        }
-        if ((account.type === 'Asset' || account.type === 'Liability') && !account.balance_sheet_classification) {
-          account.balance_sheet_classification = ['1500', '1590'].includes(account.code) ? 'Non-current' : 'Current';
-          migrated = true;
-        }
-      }
-      if (migrated) persistStore();
+export function initStore(forceReloadFromDb = false) {
+  initDatabaseSync();
+  if (forceReloadFromDb || store.accounts.length === 0) {
+    if (loadStoreFromDb(store) && store.accounts.length > 0) {
+      return;
     }
-    return;
   }
+  if (store.accounts.length > 0) return;
 
   // 1. Seed Chart of Accounts
   const accounts: Array<[string, string, AccountType, number]> = [
@@ -985,6 +948,7 @@ export function initStore() {
     ['1030', 'Reserve Cash Vault', 'Asset', 1],
     ['1100', 'Loans Receivable - Principal', 'Asset', 1],
     ['1150', 'Interest Receivable', 'Asset', 1],
+    ['1190', 'Allowance for Expected Credit Losses', 'Asset', 1],
     ['1500', 'Property, Plant & Equipment', 'Asset', 1],
     ['1590', 'Accumulated Depreciation', 'Asset', 1],
     ['2000', 'Accounts Payable', 'Liability', 0],
@@ -1000,6 +964,7 @@ export function initStore() {
     ['4400', 'Application Fee Income', 'Income', 1],
     ['4500', 'Rollover Fee Income', 'Income', 1],
     ['5000', 'Bad Debts Written Off', 'Expense', 1],
+    ['5050', 'ECL Impairment Provision', 'Expense', 1],
     ['5200', 'Savings Interest Expense', 'Expense', 1],
     ['5210', 'Finance & Borrowing Costs', 'Expense', 1],
     ['5300', 'Depreciation Expense', 'Expense', 1],
@@ -1019,10 +984,6 @@ export function initStore() {
       code,
       name,
       type,
-      balance_sheet_classification:
-        type === 'Asset' || type === 'Liability'
-          ? ['1500', '1590'].includes(code) ? 'Non-current' : 'Current'
-          : null,
       parent_id: null,
       is_control,
     });
@@ -1232,5 +1193,8 @@ export function initStore() {
     email: '',
     currency_symbol: '$',
   };
+
   persistStore();
 }
+
+initStore();

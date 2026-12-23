@@ -53,22 +53,41 @@ export function createLoanProduct(data: Partial<LoanProduct>): number {
   if (store.loan_products.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
     throw new Error(`A loan product named '${name}' already exists.`);
   }
+  const interestMethod = data.interest_method || 'flat';
+  if (!['flat', 'reducing_balance', 'interest_only_balloon', 'interest_only_then_flat'].includes(interestMethod)) {
+    throw new Error('Invalid interest method.');
+  }
+  const interestRate = Number(data.interest_rate ?? 0);
+  if (!Number.isFinite(interestRate) || interestRate < 0 || interestRate > 100) {
+    throw new Error('Interest rate must be between 0% and 100%.');
+  }
+  const validatePct = (value: unknown, label: string) => {
+    const number = Number(value ?? 0);
+    if (!Number.isFinite(number) || number < 0 || number > 100) {
+      throw new Error(`${label} must be between 0% and 100%.`);
+    }
+    return number;
+  };
+  const gracePeriodDays = Number(data.grace_period_days ?? 0);
+  if (!Number.isFinite(gracePeriodDays) || gracePeriodDays < 0 || gracePeriodDays > 365) {
+    throw new Error('Grace period must be between 0 and 365 days.');
+  }
   const id = nextId('loan_products');
   store.loan_products.push({
     id,
     name,
-    interest_method: data.interest_method || 'flat',
-    interest_rate: Number(data.interest_rate ?? 0),
+    interest_method: interestMethod,
+    interest_rate: interestRate,
     rate_period: data.rate_period || 'month',
-    admin_fee_pct: Number(data.admin_fee_pct ?? 0),
-    application_fee_pct: Number(data.application_fee_pct ?? 0),
-    penalty_pct: Number(data.penalty_pct ?? 0),
-    grace_period_days: Number(data.grace_period_days ?? 0),
+    admin_fee_pct: validatePct(data.admin_fee_pct, 'Admin fee'),
+    application_fee_pct: validatePct(data.application_fee_pct, 'Application fee'),
+    penalty_pct: validatePct(data.penalty_pct, 'Penalty'),
+    grace_period_days: gracePeriodDays,
     repayment_frequency: data.repayment_frequency || 'monthly',
     term_unit_label: data.term_unit_label || 'months',
     phase2_term_months: data.phase2_term_months ?? null,
     phase2_frequency: data.phase2_frequency ?? null,
-    active: 1,
+    active: Number(data.active ?? 1) ? 1 : 0,
   });
   return id;
 }
@@ -84,13 +103,40 @@ export function updateLoanProduct(productId: number, data: Partial<LoanProduct>)
     }
     prod.name = name;
   }
-  if (data.interest_method !== undefined) prod.interest_method = data.interest_method;
-  if (data.interest_rate !== undefined) prod.interest_rate = Number(data.interest_rate);
+  if (data.interest_method !== undefined) {
+    if (!['flat', 'reducing_balance', 'interest_only_balloon', 'interest_only_then_flat'].includes(data.interest_method)) {
+      throw new Error('Invalid interest method.');
+    }
+    prod.interest_method = data.interest_method;
+  }
+  if (data.interest_rate !== undefined) {
+    const interestRate = Number(data.interest_rate);
+    if (!Number.isFinite(interestRate) || interestRate < 0 || interestRate > 100) {
+      throw new Error('Interest rate must be between 0% and 100%.');
+    }
+    prod.interest_rate = interestRate;
+  }
   if (data.rate_period !== undefined) prod.rate_period = data.rate_period;
-  if (data.admin_fee_pct !== undefined) prod.admin_fee_pct = Number(data.admin_fee_pct);
-  if (data.application_fee_pct !== undefined) prod.application_fee_pct = Number(data.application_fee_pct);
-  if (data.penalty_pct !== undefined) prod.penalty_pct = Number(data.penalty_pct);
-  if (data.grace_period_days !== undefined) prod.grace_period_days = Number(data.grace_period_days);
+  for (const [field, label] of [
+    ['admin_fee_pct', 'Admin fee'],
+    ['application_fee_pct', 'Application fee'],
+    ['penalty_pct', 'Penalty'],
+  ] as const) {
+    if (data[field] !== undefined) {
+      const number = Number(data[field]);
+      if (!Number.isFinite(number) || number < 0 || number > 100) {
+        throw new Error(`${label} must be between 0% and 100%.`);
+      }
+      prod[field] = number;
+    }
+  }
+  if (data.grace_period_days !== undefined) {
+    const gracePeriodDays = Number(data.grace_period_days);
+    if (!Number.isFinite(gracePeriodDays) || gracePeriodDays < 0 || gracePeriodDays > 365) {
+      throw new Error('Grace period must be between 0 and 365 days.');
+    }
+    prod.grace_period_days = gracePeriodDays;
+  }
   if (data.repayment_frequency !== undefined) prod.repayment_frequency = data.repayment_frequency;
   if (data.term_unit_label !== undefined) prod.term_unit_label = data.term_unit_label;
   if (data.phase2_term_months !== undefined) prod.phase2_term_months = data.phase2_term_months;

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Trash2, Save, Edit2 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { Plus, Trash2, Save, Edit2, Database, Download } from 'lucide-react';
+import { apiFetch, getAuthToken } from '../lib/api';
 import { DataTable, inputCls, labelCls, Modal, StatusBadge, TabBar } from '../components/ui/Common';
 
 export function SettingsView({
@@ -19,9 +19,41 @@ export function SettingsView({
   // Company profile
   const [company, setCompany] = useState<Record<string, string>>({});
 
+  // Database backups
+  const [dbInfo, setDbInfo] = useState<{ engine: string; path: string; backup_dir: string; backups: Array<{ filename: string; size_bytes: number; modified_at: string }> } | null>(null);
+  const [backingUp, setBackingUp] = useState(false);
+  const [restoringFile, setRestoringFile] = useState('');
+  const [dbErr, setDbErr] = useState('');
+
+  const downloadBackupFile = async (url: string, filename: string) => {
+    try {
+      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      const tok = getAuthToken();
+      if (tok) headers['Authorization'] = `Bearer ${tok}`;
+      const res = await fetch(url, { credentials: 'include', headers });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(txt || `Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Backup download failed.');
+    }
+  };
+
   // Products
   const [products, setProducts] = useState<any[]>([]);
   const [prodModal, setProdModal] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [productError, setProductError] = useState('');
   const [editProd, setEditProd] = useState<any | null>(null);
   const [prodForm, setProdForm] = useState({
     name: '',
@@ -39,23 +71,24 @@ export function SettingsView({
     active: true,
   });
 
-  // Rate presets
-  const [presets, setPresets] = useState<Array<{ id: number; label: string; rate: number; active: number }>>([]);
-  const [presetLabel, setPresetLabel] = useState('');
-  const [presetRate, setPresetRate] = useState('');
-
   const loadAll = async () => {
     try {
-      const [locs, comp, prods, rates] = await Promise.all([
+      const [locs, comp, prods] = await Promise.all([
         apiFetch('/api/settings/locations'),
         apiFetch<Record<string, string>>('/api/company'),
         apiFetch('/api/settings/products'),
-        apiFetch('/api/settings/rate-presets'),
       ]);
       setLocations(locs);
       setCompany(comp);
       setProducts(prods);
-      setPresets(rates);
+      apiFetch<any>('/api/system/backups')
+        .then((res) => {
+          setDbInfo(res);
+          setDbErr('');
+        })
+        .catch((err) => {
+          setDbErr(err instanceof Error ? err.message : 'Unable to load backup status (Admin required).');
+        });
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Failed to load settings.');
     }
@@ -102,6 +135,7 @@ export function SettingsView({
   };
 
   const openProdModal = (p?: any) => {
+    setProductError('');
     if (p) {
       setEditProd(p);
       setProdForm({
@@ -142,6 +176,25 @@ export function SettingsView({
 
   const saveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    setProductError('');
+    if (!prodForm.name.trim()) {
+      setProductError('Enter a product name.');
+      return;
+    }
+    const numericFields = [
+      ['Interest rate', prodForm.interest_rate],
+      ['Admin fee', prodForm.admin_fee_pct],
+      ['Application fee', prodForm.application_fee_pct],
+      ['Penalty', prodForm.penalty_pct],
+      ['Grace period', prodForm.grace_period_days],
+    ] as const;
+    for (const [label, value] of numericFields) {
+      if (value === '' || !Number.isFinite(Number(value))) {
+        setProductError(`${label} must be a valid number.`);
+        return;
+      }
+    }
+    setSavingProduct(true);
     try {
       const payload = {
         ...prodForm,
@@ -165,25 +218,13 @@ export function SettingsView({
         onToast('success', 'Loan product created.');
       }
       setProdModal(false);
-      loadAll();
+      await loadAll();
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to save product.');
-    }
-  };
-
-  const addPreset = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/settings/rate-presets', {
-        method: 'POST',
-        json: { label: presetLabel, rate: Number(presetRate) },
-      });
-      setPresetLabel('');
-      setPresetRate('');
-      onToast('success', 'Interest rate preset added.');
-      loadAll();
-    } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed.');
+      const message = err instanceof Error ? err.message : 'Failed to save product.';
+      setProductError(message);
+      onToast('error', message);
+    } finally {
+      setSavingProduct(false);
     }
   };
 
@@ -191,7 +232,7 @@ export function SettingsView({
     <div className="space-y-4">
       <div>
         <h2 className="text-xl font-bold text-slate-900 dark:text-white">System Settings</h2>
-        <p className="text-xs text-slate-500 dark:text-[#8DA6C4]">Branch locations, company letterhead, loan product templates &amp; rate presets</p>
+        <p className="text-xs text-slate-500 dark:text-[#8DA6C4]">Branch locations, company letterhead &amp; loan product templates</p>
       </div>
 
       <TabBar
@@ -201,7 +242,7 @@ export function SettingsView({
           { id: 'locations', label: 'Locations' },
           { id: 'company', label: 'Company Profile' },
           { id: 'products', label: 'Loan Products' },
-          { id: 'presets', label: 'Interest Rate Presets' },
+          { id: 'backups', label: 'Database Backups' },
         ]}
       />
 
@@ -333,56 +374,111 @@ export function SettingsView({
         </div>
       )}
 
-      {tab === 'presets' && (
+      {tab === 'backups' && (
         <div className="space-y-4">
-          <form onSubmit={addPreset} className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 flex flex-wrap gap-3 items-end">
-            <div>
-              <label className={labelCls}>Preset Label</label>
-              <input
-                required
-                value={presetLabel}
-                onChange={(e) => setPresetLabel(e.target.value)}
-                placeholder="e.g. 15% Standard"
-                className={inputCls}
-              />
+          {dbErr && (
+            <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+              {dbErr}
             </div>
+          )}
+          <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <label className={labelCls}>Rate (%)</label>
-              <input
-                required
-                type="number"
-                step="0.01"
-                value={presetRate}
-                onChange={(e) => setPresetRate(e.target.value)}
-                className={inputCls}
-              />
+              <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Database className="w-4 h-4 text-blue-600 dark:text-[#60A5FA]" />
+                Automatic Daily SQLite Backups
+              </div>
+              <p className="text-xs text-slate-500 dark:text-[#8DA6C4] mt-1">
+                Engine: <span className="font-mono font-semibold">{dbInfo?.engine || (dbErr ? 'unavailable' : 'loading...')}</span> | Live DB:{' '}
+                <span className="font-mono">{dbInfo?.path || 'data/microfinance.db'}</span>
+              </p>
+              <p className="text-xs text-slate-500 dark:text-[#8DA6C4]">
+                Daily backups are created automatically once per day in <span className="font-mono">data/backups/</span> (retaining the latest 30 files).
+              </p>
             </div>
-            <button
-              type="submit"
-              className="flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
-            >
-              <Plus className="w-4 h-4" /> Add Preset
-            </button>
-          </form>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={backingUp}
+                onClick={async () => {
+                  setBackingUp(true);
+                  try {
+                    const res = await apiFetch<any>('/api/system/backups', { method: 'POST' });
+                    setDbInfo(res);
+                    setDbErr('');
+                    onToast('success', 'Database backup created.');
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : 'Backup failed.';
+                    setDbErr(msg);
+                    onToast('error', msg);
+                  } finally {
+                    setBackingUp(false);
+                  }
+                }}
+                className="px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
+              >
+                {backingUp ? 'Backing up...' : 'Create Backup Now'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const dt = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+                  downloadBackupFile('/api/system/db-backup', `microfinance-${dt}.db`);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1] hover:bg-slate-200 dark:hover:bg-[#1E3A5F]"
+              >
+                <Download className="w-3.5 h-3.5" /> Download .db
+              </button>
+            </div>
+          </div>
 
           <DataTable<any>
-            rowKey={(r) => r.id}
-            rows={presets}
+            rowKey={(r) => r.filename}
+            rows={dbInfo?.backups || []}
             columns={[
-              { key: 'label', label: 'Label' },
-              { key: 'rate', label: 'Rate (%)', align: 'right', render: (r) => `${r.rate}%` },
-              { key: 'active', label: 'Status', render: (r) => <StatusBadge status={r.active ? 'Active' : 'Inactive'} /> },
+              { key: 'filename', label: 'Backup File' },
+              {
+                key: 'size_bytes',
+                label: 'Size',
+                align: 'right',
+                render: (r) => `${(Number(r.size_bytes || 0) / 1024).toFixed(1)} KB`,
+              },
+              { key: 'modified_at', label: 'Created / Updated' },
             ]}
             renderActions={(r) => (
-              <button
-                onClick={async () => {
-                  await apiFetch(`/api/settings/rate-presets/${r.id}`, { method: 'DELETE' });
-                  loadAll();
-                }}
-                className="p-1.5 rounded bg-rose-50 dark:bg-[#3E181E] text-rose-600 dark:text-[#F87171] hover:bg-rose-100 dark:hover:bg-[#55222B]"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadBackupFile(`/api/system/backups/${encodeURIComponent(r.filename)}/download`, r.filename)
+                  }
+                  className="px-2 py-1 text-xs rounded bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1] hover:bg-slate-200 dark:hover:bg-[#1E3A5F]"
+                >
+                  Download
+                </button>
+                <button
+                  type="button"
+                  disabled={restoringFile === r.filename}
+                  onClick={async () => {
+                    if (!window.confirm(`Restore database from ${r.filename}? Current data will be backed up first.`)) return;
+                    setRestoringFile(r.filename);
+                    try {
+                      const res = await apiFetch<any>(`/api/system/backups/${encodeURIComponent(r.filename)}/restore`, {
+                        method: 'POST',
+                      });
+                      setDbInfo(res);
+                      onToast('success', `Restored from ${r.filename}. Refreshing...`);
+                      setTimeout(() => window.location.reload(), 800);
+                    } catch (err) {
+                      onToast('error', err instanceof Error ? err.message : 'Restore failed.');
+                    } finally {
+                      setRestoringFile('');
+                    }
+                  }}
+                  className="px-2 py-1 text-xs rounded bg-amber-50 dark:bg-[#3D2812] text-amber-700 dark:text-[#FBBF24] hover:opacity-90 disabled:opacity-50"
+                >
+                  {restoringFile === r.filename ? 'Restoring...' : 'Restore'}
+                </button>
+              </div>
             )}
           />
         </div>
@@ -395,10 +491,17 @@ export function SettingsView({
         widthClass="max-w-2xl"
       >
         <form onSubmit={saveProduct} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {productError && (
+            <div className="sm:col-span-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+              {productError}
+            </div>
+          )}
           <div className="sm:col-span-2">
             <label className={labelCls}>Product Name *</label>
             <input
               required
+              maxLength={80}
+              placeholder="e.g. 12-Month Personal Loan"
               value={prodForm.name}
               onChange={(e) => setProdForm({ ...prodForm, name: e.target.value })}
               className={inputCls}
@@ -411,10 +514,10 @@ export function SettingsView({
               onChange={(e) => setProdForm({ ...prodForm, interest_method: e.target.value })}
               className={inputCls}
             >
-              <option value="flat">flat</option>
-              <option value="reducing_balance">reducing_balance</option>
-              <option value="interest_only_balloon">interest_only_balloon</option>
-              <option value="interest_only_then_flat">interest_only_then_flat</option>
+              <option value="flat">Flat interest</option>
+              <option value="reducing_balance">Reducing balance</option>
+              <option value="interest_only_balloon">Interest only with balloon</option>
+              <option value="interest_only_then_flat">Interest only then flat</option>
             </select>
           </div>
           <div>
@@ -422,6 +525,8 @@ export function SettingsView({
             <input
               type="number"
               step="0.01"
+              min="0"
+              max="100"
               value={prodForm.interest_rate}
               onChange={(e) => setProdForm({ ...prodForm, interest_rate: e.target.value })}
               className={inputCls}
@@ -456,6 +561,8 @@ export function SettingsView({
             <input
               type="number"
               step="0.01"
+              min="0"
+              max="100"
               value={prodForm.admin_fee_pct}
               onChange={(e) => setProdForm({ ...prodForm, admin_fee_pct: e.target.value })}
               className={inputCls}
@@ -466,6 +573,8 @@ export function SettingsView({
             <input
               type="number"
               step="0.01"
+              min="0"
+              max="100"
               value={prodForm.application_fee_pct}
               onChange={(e) => setProdForm({ ...prodForm, application_fee_pct: e.target.value })}
               className={inputCls}
@@ -497,6 +606,29 @@ export function SettingsView({
               </div>
             </>
           )}
+          <div>
+            <label className={labelCls}>Penalty (%)</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              max="100"
+              value={prodForm.penalty_pct}
+              onChange={(e) => setProdForm({ ...prodForm, penalty_pct: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>Grace Period (days)</label>
+            <input
+              type="number"
+              min="0"
+              max="365"
+              value={prodForm.grace_period_days}
+              onChange={(e) => setProdForm({ ...prodForm, grace_period_days: e.target.value })}
+              className={inputCls}
+            />
+          </div>
           <div className="sm:col-span-2 flex items-center justify-between pt-2">
             <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-[#CBD5E1]">
               <input
@@ -516,9 +648,10 @@ export function SettingsView({
               </button>
               <button
                 type="submit"
-                className="px-5 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                disabled={savingProduct}
+                className="px-5 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:cursor-not-allowed disabled:opacity-60"
               >
-                Save Product
+                {savingProduct ? 'Saving...' : 'Save Product'}
               </button>
             </div>
           </div>

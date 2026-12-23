@@ -1,20 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Trash2, Lock, CheckCircle, AlertCircle, Download, Printer } from 'lucide-react';
+import { Plus, Trash2, Lock, CheckCircle, AlertCircle, Upload } from 'lucide-react';
 import {
   apiFetch,
   canPerm,
-  downloadCsv,
   fmtMoney,
   NavIntent,
   parseCsvText,
   PermissionMatrix,
   todayStr,
-  printPdfReport,
   User,
 } from '../lib/api';
 import {
+  ConfirmModal,
   DataTable,
-  CsvImportMenu,
   inputCls,
   labelCls,
   Modal,
@@ -24,81 +22,6 @@ import {
 } from '../components/ui/Common';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const GL_CODE_PREFIX: Record<string, string> = {
-  Asset: '1', Liability: '2', Equity: '3', Income: '4', Expense: '5',
-};
-
-function nextGLCodePreview(accounts: any[], type: string): string {
-  const prefix = GL_CODE_PREFIX[type];
-  if (!prefix) return '';
-  const start = Number(`${prefix}000`);
-  const end = Number(`${prefix}999`);
-  const next = Math.max(
-    start,
-    ...accounts
-      .filter((account) => /^\d{4}$/.test(account.code) && account.code.startsWith(prefix))
-      .map((account) => Number(account.code) + 1)
-  );
-  return next <= end ? String(next).padStart(4, '0') : 'No codes available';
-}
-
-type JournalLineDraft = { id: string; account: string; debit: string; credit: string; memo: string };
-type JournalEntryDraft = {
-  id: string;
-  entry_date: string;
-  description: string;
-  location: string;
-  lines: JournalLineDraft[];
-};
-
-function draftId() {
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function newJournalLine(): JournalLineDraft {
-  return { id: draftId(), account: '', debit: '', credit: '', memo: '' };
-}
-
-function newJournalEntry(date: string): JournalEntryDraft {
-  return {
-    id: draftId(),
-    entry_date: date,
-    description: '',
-    location: '',
-    lines: [newJournalLine(), newJournalLine(), newJournalLine(), newJournalLine()],
-  };
-}
-
-function defaultEclPolicyForm() {
-  return {
-    stage_2_days_past_due: 30,
-    stage_3_days_past_due: 90,
-    stage_1_pd_12m: '',
-    stage_2_pd_lifetime: '',
-    lgd: '',
-    scenarios: [
-      { name: 'Base', weight_pct: 100, pd_multiplier: 1 },
-      { name: 'Upside', weight_pct: 0, pd_multiplier: 0.8 },
-      { name: 'Downside', weight_pct: 0, pd_multiplier: 1.2 },
-    ],
-  };
-}
-
-function journalEntrySummary(entry: JournalEntryDraft) {
-  const lines = entry.lines.filter((line) =>
-    Boolean(line.account || line.memo || Number(line.debit) || Number(line.credit))
-  );
-  const debit = lines.reduce((sum, line) => sum + (Number(line.debit) || 0), 0);
-  const credit = lines.reduce((sum, line) => sum + (Number(line.credit) || 0), 0);
-  const linesValid = lines.length >= 2 && lines.every((line) => {
-    const dr = Number(line.debit) || 0;
-    const cr = Number(line.credit) || 0;
-    return Boolean(line.account) && dr >= 0 && cr >= 0 && ((dr > 0) !== (cr > 0));
-  });
-  const isEmpty = !entry.description.trim() && !entry.location && lines.length === 0;
-  const balanced = Boolean(entry.entry_date && entry.description.trim()) && linesValid && debit > 0 && Math.abs(debit - credit) < 0.005;
-  return { lines, debit, credit, balanced, isEmpty };
-}
 
 export function AccountingView({
   user,
@@ -142,8 +65,14 @@ export function AccountingView({
   const [expDesc, setExpDesc] = useState('');
 
   // Journal Entry
-  const [jeEntries, setJeEntries] = useState<JournalEntryDraft[]>([newJournalEntry(today)]);
-  const [jeBatchName, setJeBatchName] = useState('');
+  const [jeDate, setJeDate] = useState(today);
+  const [jeDesc, setJeDesc] = useState('');
+  const [jeRef, setJeRef] = useState('');
+  const [jeLocation, setJeLocation] = useState('');
+  const [jeLines, setJeLines] = useState<Array<{ account: string; debit: string; credit: string; memo: string }>>([
+    { account: '', debit: '', credit: '', memo: '' },
+    { account: '1000', debit: '', credit: '', memo: '' },
+  ]);
 
   // Budgets
   const [budgets, setBudgets] = useState<any[]>([]);
@@ -160,26 +89,16 @@ export function AccountingView({
   const [reconData, setReconData] = useState<any | null>(null);
 
   // Financials
-  const [finTab, setFinTab] = useState<'income' | 'income_loc' | 'balance' | 'trial' | 'cashflow' | 'ecl'>('income');
+  const [finTab, setFinTab] = useState<'income' | 'income_loc' | 'balance' | 'trial' | 'cashflow'>('income');
   const [finFrom, setFinFrom] = useState(yearStart);
   const [finTo, setFinTo] = useState(today);
   const [finData, setFinData] = useState<any | null>(null);
-  const [eclPolicyForm, setEclPolicyForm] = useState<any>(defaultEclPolicyForm);
-  const [eclPolicyBusy, setEclPolicyBusy] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
-  const [closeYear, setCloseYear] = useState(String(Number(today.slice(0, 4)) - 1));
-  const [closeBusy, setCloseBusy] = useState(false);
 
   // Chart of accounts modal
   const [coaModal, setCoaModal] = useState(false);
   const [coaEdit, setCoaEdit] = useState<any | null>(null);
-  const [coaForm, setCoaForm] = useState({
-    code: '',
-    name: '',
-    type: 'Expense',
-    is_control: false,
-    balance_sheet_classification: 'Current',
-  });
+  const [coaForm, setCoaForm] = useState({ code: '', name: '', type: 'Expense', is_control: false });
 
   // Postings
   const [postFrom, setPostFrom] = useState(yearStart);
@@ -247,95 +166,11 @@ export function AccountingView({
       else if (ft === 'income_loc') url = `/api/financials/income-statement-location?date_from=${finFrom}&date_to=${finTo}`;
       else if (ft === 'balance') url = `/api/financials/balance-sheet?as_of=${finTo}`;
       else if (ft === 'trial') url = `/api/financials/trial-balance?as_of=${finTo}`;
-      else if (ft === 'ecl') url = `/api/financials/ifrs9-ecl?as_of=${finTo}`;
       else url = `/api/financials/cash-flow?date_from=${finFrom}&date_to=${finTo}`;
-      const result = await apiFetch(url);
-      setFinData(result);
-      if (ft === 'ecl') {
-        const policy = (result as any)?.policy;
-        setEclPolicyForm(policy && Array.isArray(policy.scenarios) ? policy : defaultEclPolicyForm());
-      }
+      setFinData(await apiFetch(url));
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Failed to load statement.');
     }
-  };
-
-  const saveEclPolicy = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setEclPolicyBusy(true);
-    try {
-      const policy = await apiFetch<any>('/api/financials/ifrs9-ecl/policy', { method: 'PUT', json: eclPolicyForm });
-      setEclPolicyForm(policy && Array.isArray(policy.scenarios) ? policy : eclPolicyForm);
-      onToast('success', 'IFRS 9 ECL assumptions saved.');
-      await loadFinancials('ecl');
-    } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Could not save ECL assumptions.');
-    } finally {
-      setEclPolicyBusy(false);
-    }
-  };
-
-  const financialExport = () => {
-    const rows: Array<Array<string>> = [];
-    let title = 'Financial Statement';
-    let headers = ['Category', 'GL Code', 'Account', 'Amount'];
-
-    if (finTab === 'balance') {
-      title = `Balance Sheet as of ${finTo}`;
-      const addAccounts = (section: string, entries: any[], amount: (entry: any) => number) => {
-        rows.push([section, '', '', '']);
-        for (const entry of entries) rows.push([section, entry.code, entry.name, fmtMoney(amount(entry))]);
-      };
-      addAccounts('Current Assets', finData.current_assets || [], (a) => a.debit - a.credit);
-      rows.push(['Total Current Assets', '', '', fmtMoney(finData.total_current_assets)]);
-      addAccounts('Non-current Assets', finData.non_current_assets || [], (a) => a.debit - a.credit);
-      rows.push(['Total Non-current Assets', '', '', fmtMoney(finData.total_non_current_assets)]);
-      rows.push(['Total Assets', '', '', fmtMoney(finData.total_assets)]);
-      addAccounts('Current Liabilities', finData.current_liabilities || [], (a) => a.credit - a.debit);
-      rows.push(['Total Current Liabilities', '', '', fmtMoney(finData.total_current_liabilities)]);
-      addAccounts('Non-current Liabilities', finData.non_current_liabilities || [], (a) => a.credit - a.debit);
-      rows.push(['Total Non-current Liabilities', '', '', fmtMoney(finData.total_non_current_liabilities)]);
-      rows.push(['Total Liabilities', '', '', fmtMoney(finData.total_liabilities)]);
-      addAccounts('Equity', finData.equity || [], (a) => a.credit - a.debit);
-      rows.push(['Profit or Loss for the Year', '', '', fmtMoney(finData.profit_loss_current)]);
-      rows.push(['Total Equity', '', '', fmtMoney(finData.total_equity)]);
-      rows.push(['Total Liabilities & Equity', '', '', fmtMoney(finData.total_liabilities_and_equity)]);
-    } else if (finTab === 'income') {
-      title = `Income Statement ${finFrom} to ${finTo}`;
-      for (const entry of finData.income || []) rows.push(['Income', entry.code, entry.name, fmtMoney(entry.amount)]);
-      rows.push(['Total Income', '', '', fmtMoney(finData.total_income)]);
-      for (const entry of finData.expenses || []) rows.push(['Expense', entry.code, entry.name, fmtMoney(entry.amount)]);
-      rows.push(['Total Expenses', '', '', fmtMoney(finData.total_expenses)]);
-      rows.push(['Net Income', '', '', fmtMoney(finData.net_income)]);
-    } else if (finTab === 'ecl') {
-      title = `IFRS 9 Expected Credit Loss as of ${finTo}`;
-      headers = ['Stage', 'Loan #', 'Client', 'Location', 'Days Past Due', 'Exposure', 'PD', 'LGD', 'ECL Estimate'];
-      for (const row of finData.rows || []) rows.push([
-        `Stage ${row.stage}`, row.loan_no, row.client, row.location, String(row.days_past_due),
-        fmtMoney(row.exposure), row.weighted_pd_pct === null ? '' : `${row.weighted_pd_pct.toFixed(2)}%`,
-        row.lgd_pct === null ? '' : `${row.lgd_pct.toFixed(2)}%`, row.ecl === null ? '' : fmtMoney(row.ecl),
-      ]);
-      if (finData.total_ecl !== null) rows.push(['TOTAL', '', '', '', '', fmtMoney(finData.total_exposure), '', '', fmtMoney(finData.total_ecl)]);
-    } else if (finTab === 'cashflow') {
-      title = `Cash Flow ${finFrom} to ${finTo}`;
-      headers = ['Category', 'Description', 'Amount'];
-      rows.push(['Opening Cash', '', fmtMoney(finData.opening_cash)]);
-      for (const entry of finData.inflows || []) rows.push(['Cash Inflow', entry.description, fmtMoney(entry.amount)]);
-      rows.push(['Net Change in Cash', '', fmtMoney(finData.net_change_in_cash)]);
-      for (const entry of finData.outflows || []) rows.push(['Cash Outflow', entry.description, fmtMoney(entry.amount)]);
-      rows.push(['Closing Cash', '', fmtMoney(finData.closing_cash)]);
-    }
-    return { title, headers, rows };
-  };
-
-  const exportFinancialCsv = () => {
-    const report = financialExport();
-    void downloadCsv(`${report.title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.csv`, report.headers, report.rows);
-  };
-
-  const exportFinancialPdf = () => {
-    const report = financialExport();
-    void printPdfReport(report.title, report.headers, report.rows);
   };
 
   useEffect(() => {
@@ -394,45 +229,30 @@ export function AccountingView({
     }
   };
 
-  const jeSummaries = jeEntries.map(journalEntrySummary);
-  const jeEnteredCount = jeSummaries.filter((entry) => !entry.isEmpty).length;
-  const jeDr = jeSummaries.reduce((sum, entry) => sum + entry.debit, 0);
-  const jeCr = jeSummaries.reduce((sum, entry) => sum + entry.credit, 0);
-  const jeBalanced = Boolean(jeBatchName.trim()) && jeSummaries.some((entry) => entry.balanced) && jeSummaries.every((entry) => entry.balanced || entry.isEmpty);
-  const canStartNextTransaction = Boolean(jeBatchName.trim()) && jeSummaries.length > 0 && jeSummaries.every((entry) => entry.balanced);
-
-  const updateJournalEntry = (entryId: string, update: (entry: JournalEntryDraft) => JournalEntryDraft) => {
-    setJeEntries((entries) => entries.map((entry) => entry.id === entryId ? update(entry) : entry));
-  };
-
-  const startNextTransaction = () => {
-    if (!canStartNextTransaction) return;
-    setJeEntries((entries) => [...entries, newJournalEntry(today)]);
-  };
+  const jeDr = jeLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
+  const jeCr = jeLines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
+  const jeBalanced = Math.abs(jeDr - jeCr) < 0.005 && jeDr > 0;
 
   const submitJournal = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const response = await apiFetch<{ count: number }>('/api/accounting/journal-entry', {
+      await apiFetch('/api/accounting/journal-entry', {
         method: 'POST',
         json: {
-          batch_name: jeBatchName.trim(),
-          entries: jeEntries.filter((_entry, index) => jeSummaries[index].balanced).map((entry) => ({
-            entry_date: entry.entry_date,
-            description: entry.description.trim(),
-            location: entry.location || null,
-            lines: journalEntrySummary(entry).lines.map((line) => ({
-              account: line.account,
-              debit: Number(line.debit) || 0,
-              credit: Number(line.credit) || 0,
-              memo: line.memo.trim() || null,
-            })),
-          })),
+          entry_date: jeDate,
+          description: jeDesc,
+          reference: jeRef,
+          location: jeLocation || null,
+          lines: jeLines.filter((l) => l.account && (Number(l.debit) > 0 || Number(l.credit) > 0)),
         },
       });
-      onToast('success', `${response.count} journal ${response.count === 1 ? 'entry' : 'entries'} posted.`);
-      setJeEntries([newJournalEntry(today)]);
-      setJeBatchName('');
+      onToast('success', 'Journal entry posted.');
+      setJeDesc('');
+      setJeRef('');
+      setJeLines([
+        { account: '', debit: '', credit: '', memo: '' },
+        { account: '1000', debit: '', credit: '', memo: '' },
+      ]);
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Journal entry failed.');
     }
@@ -525,42 +345,30 @@ export function AccountingView({
     }
   };
 
-  const handleYearEndClose = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!closeYearValid || closeBusy) return;
-    setCloseBusy(true);
+  const handleClosePeriod = async () => {
     try {
-      const res = await apiFetch<any>('/api/financials/year-end-close', {
+      const res = await apiFetch<any>('/api/financials/close-period', {
         method: 'POST',
-        json: { year: Number(closeYear) },
+        json: { date_from: finFrom, date_to: finTo },
       });
-      const resultLabel = res.net_income >= 0
-        ? `Net profit ${fmtMoney(res.net_income)} transferred to Retained Earnings.`
-        : `Net loss ${fmtMoney(Math.abs(res.net_income))} transferred to Retained Earnings.`;
-      onToast('success', `Financial year ${res.year} closed. ${resultLabel}`);
+      onToast('success', `Period closed to 3200 P&L Account (Net Income: ${fmtMoney(res.net_income)}).`);
       setCloseOpen(false);
       loadFinancials(finTab);
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Year-end close failed.');
-    } finally {
-      setCloseBusy(false);
+      onToast('error', err instanceof Error ? err.message : 'Period close failed.');
     }
   };
 
   const saveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const accountPayload = {
-        ...coaForm,
-        balance_sheet_classification:
-          coaForm.type === 'Asset' || coaForm.type === 'Liability'
-            ? coaForm.balance_sheet_classification
-            : null,
-      };
       if (coaEdit) {
-        await apiFetch(`/api/accounting/accounts/${coaEdit.id}`, { method: 'PUT', json: accountPayload });
+        await apiFetch(`/api/accounting/accounts/${coaEdit.id}`, { method: 'PUT', json: coaForm });
       } else {
-        await apiFetch('/api/accounting/accounts', { method: 'POST', json: accountPayload });
+        await apiFetch('/api/accounting/accounts', {
+          method: 'POST',
+          json: { name: coaForm.name, type: coaForm.type, is_control: coaForm.is_control },
+        });
       }
       onToast('success', 'Chart of accounts updated.');
       setCoaModal(false);
@@ -570,6 +378,21 @@ export function AccountingView({
     }
   };
 
+  useEffect(() => {
+    if (!coaModal || coaEdit) return;
+    let active = true;
+    apiFetch<{ code: string }>(`/api/accounting/accounts/next-code?type=${encodeURIComponent(coaForm.type)}`)
+      .then(({ code }) => {
+        if (active) setCoaForm((form) => ({ ...form, code }));
+      })
+      .catch((err) => {
+        if (active) onToast('error', err instanceof Error ? err.message : 'Failed to generate account code.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [coaModal, coaEdit, coaForm.type]);
+
   const coaTabs = [
     { id: 'quick', label: 'Quick Posting & Expenses' },
     { id: 'journal', label: 'Journal Entry' },
@@ -578,19 +401,6 @@ export function AccountingView({
     ...(isAdmin ? [{ id: 'coa', label: 'Chart of Accounts' }] : []),
     { id: 'postings', label: 'Recent Postings' },
   ];
-
-  const qpTargetAccount = accounts.find((account) => account.code === qpAccount);
-  const qpOffsetAccount = accounts.find((account) => account.code === qpOffset);
-  const qpTargetIsDebit = qpTargetAccount
-    ? (qpTargetAccount.type === 'Asset' || qpTargetAccount.type === 'Expense')
-      ? qpDir === 'increase'
-      : qpDir === 'decrease'
-    : false;
-  const qpAmountValue = Number(qpAmount) || 0;
-  const cashFlowTotalInflows = (finData?.inflows || []).reduce((sum: number, row: any) => sum + (Number(row.amount) || 0), 0);
-  const cashFlowTotalOutflows = (finData?.outflows || []).reduce((sum: number, row: any) => sum + (Number(row.amount) || 0), 0);
-  const closeYearDate = `${closeYear}-12-31`;
-  const closeYearValid = /^\d{4}$/.test(closeYear) && Number(closeYear) >= 1900 && closeYearDate <= today;
 
   return (
     <div className="space-y-4">
@@ -603,107 +413,70 @@ export function AccountingView({
 
       {/* QUICK POSTING & EXPENSES */}
       {tab === 'quick' && (
-        <div className="space-y-4">
-          <form onSubmit={submitQuickPosting} className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-[#1E3552] dark:bg-[#0E1C2E]">
-            <div className="border-b border-slate-200 bg-slate-50/80 px-5 py-4 dark:border-[#1E3552] dark:bg-[#14263D]/70">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Quick Ledger Entry</h3>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8DA6C4]">Complete the three columns from left to right: details, accounts, then posting review.</p>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <form onSubmit={submitQuickPosting} className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-3">
+            <h3 className="text-sm font-bold text-blue-600 dark:text-[#60A5FA]">Quick Ledger Entry</h3>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelCls}>Date</label>
+                <input type="date" value={qpDate} onChange={(e) => setQpDate(e.target.value)} className={inputCls} required />
+              </div>
+              <div>
+                <label className={labelCls}>Direction</label>
+                <select value={qpDir} onChange={(e) => setQpDir(e.target.value as any)} className={inputCls}>
+                  <option value="increase">Increase Account</option>
+                  <option value="decrease">Decrease Account</option>
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>Target Account *</label>
+                <select value={qpAccount} onChange={(e) => setQpAccount(e.target.value)} className={inputCls} required>
+                  <option value="">-- Select Account --</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.code}>{a.code} - {a.name} ({a.type})</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>Offset Account</label>
+                <select value={qpOffset} onChange={(e) => setQpOffset(e.target.value)} className={inputCls}>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.code}>{a.code} - {a.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>Amount ($) *</label>
+                <MoneyInput value={qpAmount} onChange={setQpAmount} />
+              </div>
+              <div>
+                <label className={labelCls}>Branch / Location</label>
+                <select value={qpLocation} onChange={(e) => setQpLocation(e.target.value)} className={inputCls}>
+                  <option value="">(Unallocated)</option>
+                  {locations.map((l) => (
+                    <option key={l} value={l}>{l}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="col-span-2">
+                <label className={labelCls}>Description *</label>
+                <input required value={qpDesc} onChange={(e) => setQpDesc(e.target.value)} className={inputCls} />
+              </div>
+              <div className="col-span-2">
+                <label className={labelCls}>Reference</label>
+                <input value={qpRef} onChange={(e) => setQpRef(e.target.value)} className={inputCls} />
+              </div>
             </div>
-
-            <div className="grid grid-cols-1 gap-0 divide-y divide-slate-200 dark:divide-[#1E3552] xl:grid-cols-3 xl:divide-x xl:divide-y-0">
-              <section className="space-y-3 p-5">
-                <div className="mb-1">
-                  <h4 className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-[#8DA6C4]">01 · Transaction details</h4>
-                  <p className="mt-1 text-[11px] text-slate-400">What happened and when?</p>
-                </div>
-                <div>
-                  <label className={labelCls}>Posting date *</label>
-                  <input type="date" value={qpDate} onChange={(e) => setQpDate(e.target.value)} className={inputCls} required />
-                </div>
-                <div>
-                  <label className={labelCls}>Adjustment</label>
-                  <select value={qpDir} onChange={(e) => setQpDir(e.target.value as 'increase' | 'decrease')} className={inputCls}>
-                    <option value="increase">Increase target balance</option>
-                    <option value="decrease">Decrease target balance</option>
-                  </select>
-                </div>
-                <div>
-                  <label className={labelCls}>Amount *</label>
-                  <MoneyInput value={qpAmount} onChange={setQpAmount} />
-                </div>
-                <div>
-                  <label className={labelCls}>Description *</label>
-                  <input required value={qpDesc} onChange={(e) => setQpDesc(e.target.value)} className={inputCls} placeholder="Why is this adjustment being made?" />
-                </div>
-                <div>
-                  <label className={labelCls}>Reference <span className="font-normal text-slate-400">(optional)</span></label>
-                  <input value={qpRef} onChange={(e) => setQpRef(e.target.value)} className={inputCls} placeholder="Invoice or document number" />
-                </div>
-              </section>
-
-              <section className="space-y-3 p-5">
-                <div className="mb-1">
-                  <h4 className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-[#8DA6C4]">02 · Accounts</h4>
-                  <p className="mt-1 text-[11px] text-slate-400">Choose the account to change and its balancing account.</p>
-                </div>
-                <div>
-                  <label className={labelCls}>Target account *</label>
-                  <select value={qpAccount} onChange={(e) => setQpAccount(e.target.value)} className={inputCls} required>
-                    <option value="">Choose account to adjust</option>
-                    {accounts.map((a) => <option key={a.id} value={a.code}>{a.code} — {a.name} ({a.type})</option>)}
-                  </select>
-                  <p className="mt-1 text-[11px] text-slate-400">This is the account the adjustment increases or decreases.</p>
-                </div>
-                <div>
-                  <label className={labelCls}>Offset account *</label>
-                  <select value={qpOffset} onChange={(e) => setQpOffset(e.target.value)} className={inputCls} required>
-                    {accounts.map((a) => <option key={a.id} value={a.code}>{a.code} — {a.name}</option>)}
-                  </select>
-                  <p className="mt-1 text-[11px] text-slate-400">The other side of the balanced journal entry.</p>
-                </div>
-                <div>
-                  <label className={labelCls}>Branch / location</label>
-                  <select value={qpLocation} onChange={(e) => setQpLocation(e.target.value)} className={inputCls}>
-                    <option value="">Unallocated</option>
-                    {locations.map((l) => <option key={l} value={l}>{l}</option>)}
-                  </select>
-                </div>
-                {qpAccount && qpAccount === qpOffset && <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300">Choose a different offset account so this entry changes the ledger balance.</p>}
-              </section>
-
-              <section className="space-y-3 p-5">
-                <div className="mb-1">
-                  <h4 className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-[#8DA6C4]">03 · Posting review</h4>
-                  <p className="mt-1 text-[11px] text-slate-400">The system calculates the debit and credit side.</p>
-                </div>
-                {qpTargetAccount ? (
-                  <div className="space-y-2">
-                    {[
-                      { title: qpTargetIsDebit ? 'Debit' : 'Credit', account: qpTargetAccount },
-                      { title: qpTargetIsDebit ? 'Credit' : 'Debit', account: qpOffsetAccount },
-                    ].map((line, index) => (
-                      <div key={index} className="rounded-xl border border-slate-200 bg-white p-3 dark:border-[#1E3552] dark:bg-[#0E1C2E]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className={`rounded-md px-2 py-1 text-[10px] font-bold uppercase tracking-wide ${line.title === 'Debit' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300' : 'bg-violet-50 text-violet-700 dark:bg-violet-950/40 dark:text-violet-300'}`}>{line.title}</span>
-                          <strong className="font-mono text-sm tabular-nums text-slate-900 dark:text-white">{fmtMoney(Math.round(qpAmountValue * 100))}</strong>
-                        </div>
-                        <div className="mt-2 truncate text-xs font-semibold text-slate-800 dark:text-slate-100">{line.account ? `${line.account.code} — ${line.account.name}` : 'Select an offset account'}</div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="rounded-lg border border-dashed border-slate-300 px-3 py-3 text-center text-xs text-slate-500 dark:border-[#29415C] dark:text-[#8DA6C4]">Select a target account to preview the debit and credit.</p>
-                )}
-              </section>
-            </div>
-
-            {canEdit && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/70 px-5 py-3 dark:border-[#1E3552] dark:bg-[#14263D]/50">
-              <span className="text-xs text-slate-500 dark:text-[#8DA6C4]">Both sides will post for {fmtMoney(Math.round(qpAmountValue * 100))}.</span>
-              <button type="submit" disabled={!qpAccount || !qpOffset || qpAccount === qpOffset || !qpDesc.trim() || qpAmountValue <= 0} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40">Post Ledger Entry</button>
-            </div>}
+            {canEdit && (
+              <div className="flex justify-end">
+                <button type="submit" className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white">
+                  Post Quick Entry
+                </button>
+              </div>
+            )}
           </form>
 
-          <form onSubmit={submitExpense} className="max-w-5xl bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-3">
+          <form onSubmit={submitExpense} className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-3">
             <h3 className="text-sm font-bold text-amber-600 dark:text-[#FBBF24]">Record Operating Expense</h3>
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -744,85 +517,129 @@ export function AccountingView({
 
       {/* JOURNAL ENTRY */}
       {tab === 'journal' && (
-        <form onSubmit={submitJournal} className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-[#1E3552] bg-white dark:bg-[#0E1C2E] p-4">
-            <div className="flex min-w-0 flex-1 flex-wrap items-end justify-between gap-3">
-              <div className="max-w-2xl">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Journal batch</h3>
-                <p className="text-xs text-slate-500 dark:text-[#8DA6C4]">Each transaction starts with four lines and can have more. Date and description stay shared across its lines. When balanced, choose Next Transaction to continue.</p>
-              </div>
-              <div className="w-full max-w-sm">
-                <label className={labelCls}>Journal Batch Name *</label>
-                <input value={jeBatchName} onChange={(e) => setJeBatchName(e.target.value)} className={inputCls} placeholder="e.g. December payroll adjustments" required />
-              </div>
+        <form onSubmit={submitJournal} className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-5 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div>
+              <label className={labelCls}>Entry Date *</label>
+              <input type="date" value={jeDate} onChange={(e) => setJeDate(e.target.value)} className={inputCls} required />
             </div>
-            {canEdit && <button type="button" onClick={startNextTransaction} disabled={!canStartNextTransaction} className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40"><Plus className="h-4 w-4" /> Next Transaction</button>}
+            <div className="sm:col-span-2">
+              <label className={labelCls}>Description *</label>
+              <input value={jeDesc} onChange={(e) => setJeDesc(e.target.value)} className={inputCls} required />
+            </div>
+            <div>
+              <label className={labelCls}>Branch / Location</label>
+              <select value={jeLocation} onChange={(e) => setJeLocation(e.target.value)} className={inputCls}>
+                <option value="">(Unallocated)</option>
+                {locations.map((l) => (
+                  <option key={l} value={l}>{l}</option>
+                ))}
+              </select>
+            </div>
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-[#1E3552] bg-white dark:bg-[#0E1C2E]">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[1320px] text-sm">
-                <thead className="bg-slate-50 text-xs uppercase text-slate-600 dark:bg-[#14263D] dark:text-[#8DA6C4]">
-                  <tr>
-                    <th className="w-24 px-2 py-2 text-left">Entry</th>
-                    <th className="w-40 px-2 py-2 text-left">Date *</th>
-                    <th className="min-w-[220px] px-2 py-2 text-left">Description *</th>
-                    <th className="min-w-[260px] px-2 py-2 text-left">GL Account</th>
-                    <th className="w-36 px-2 py-2 text-right">Debit</th>
-                    <th className="w-36 px-2 py-2 text-right">Credit</th>
-                    <th className="min-w-[180px] px-2 py-2 text-left">Location</th>
-                    <th className="w-20 px-2 py-2 text-center">Actions</th>
+          <div className="border border-slate-200 dark:border-[#1E3552] rounded-lg overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 dark:bg-[#14263D] text-slate-600 dark:text-[#8DA6C4] text-xs uppercase">
+                <tr>
+                  <th className="px-3 py-2 text-left">Account</th>
+                  <th className="px-3 py-2 text-right">Debit ($)</th>
+                  <th className="px-3 py-2 text-right">Credit ($)</th>
+                  <th className="px-3 py-2 text-left">Memo</th>
+                  <th className="px-2 py-2" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-[#172C47]">
+                {jeLines.map((line, i) => (
+                  <tr key={i}>
+                    <td className="p-2">
+                      <select
+                        value={line.account}
+                        onChange={(e) => {
+                          const next = [...jeLines];
+                          next[i].account = e.target.value;
+                          setJeLines(next);
+                        }}
+                        className={inputCls}
+                      >
+                        <option value="">-- Select --</option>
+                        {accounts.map((a) => (
+                          <option key={a.id} value={a.code}>{a.code} - {a.name}</option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="p-2 w-32">
+                      <MoneyInput
+                        value={line.debit}
+                        onChange={(v) => {
+                          const next = [...jeLines];
+                          next[i].debit = v;
+                          setJeLines(next);
+                        }}
+                      />
+                    </td>
+                    <td className="p-2 w-32">
+                      <MoneyInput
+                        value={line.credit}
+                        onChange={(v) => {
+                          const next = [...jeLines];
+                          next[i].credit = v;
+                          setJeLines(next);
+                        }}
+                      />
+                    </td>
+                    <td className="p-2">
+                      <input
+                        value={line.memo}
+                        onChange={(e) => {
+                          const next = [...jeLines];
+                          next[i].memo = e.target.value;
+                          setJeLines(next);
+                        }}
+                        className={inputCls}
+                      />
+                    </td>
+                    <td className="p-2 text-center">
+                      {jeLines.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setJeLines(jeLines.filter((_, idx) => idx !== i))}
+                          className="p-1.5 rounded bg-rose-50 dark:bg-[#3E181E] text-rose-600 dark:text-[#F87171]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </td>
                   </tr>
-                </thead>
-                <tbody>
-                  {jeEntries.flatMap((entry, entryIndex) => {
-                    const summary = jeSummaries[entryIndex];
-                    return entry.lines.map((line, lineIndex) => {
-                      const isLastLine = lineIndex === entry.lines.length - 1;
-                      return (
-                        <tr key={line.id} className="border-t border-slate-100 dark:border-[#172C47]">
-                          <td className="px-2 py-2">
-                            <div className="font-semibold text-slate-700 dark:text-slate-200">{String(entryIndex + 1).padStart(3, '0')}</div>
-                            <div className={`mt-0.5 text-[10px] font-semibold ${summary.balanced ? 'text-emerald-600 dark:text-emerald-300' : summary.isEmpty ? 'text-slate-400' : 'text-amber-600 dark:text-amber-300'}`}>
-                              {summary.balanced ? 'Balanced' : summary.isEmpty ? 'Next' : 'Open'}
-                            </div>
-                          </td>
-                          <td className="px-2 py-2"><input type="date" value={entry.entry_date} onChange={(e) => updateJournalEntry(entry.id, (row) => ({ ...row, entry_date: e.target.value }))} className={inputCls} required /></td>
-                          <td className="px-2 py-2"><input autoFocus={summary.isEmpty && lineIndex === 0} aria-label={`Entry ${entryIndex + 1} description`} value={entry.description} onChange={(e) => updateJournalEntry(entry.id, (row) => ({ ...row, description: e.target.value }))} className={inputCls} placeholder="Transaction description" /></td>
-                          <td className="px-2 py-2"><select value={line.account} onChange={(e) => updateJournalEntry(entry.id, (row) => ({ ...row, lines: row.lines.map((item) => item.id === line.id ? { ...item, account: e.target.value } : item) }))} className={inputCls}>
-                            <option value="">Select GL account</option>
-                            {accounts.map((account) => <option key={account.id} value={account.code}>{account.code} — {account.name}</option>)}
-                          </select></td>
-                          <td className="px-2 py-2"><MoneyInput value={line.debit} onChange={(value) => updateJournalEntry(entry.id, (row) => ({ ...row, lines: row.lines.map((item) => item.id === line.id ? { ...item, debit: value, credit: value ? '' : item.credit } : item) }))} /></td>
-                          <td className="px-2 py-2"><MoneyInput value={line.credit} onChange={(value) => updateJournalEntry(entry.id, (row) => ({ ...row, lines: row.lines.map((item) => item.id === line.id ? { ...item, credit: value, debit: value ? '' : item.debit } : item) }))} /></td>
-                          <td className="px-2 py-2"><select aria-label={`Entry ${entryIndex + 1} location`} value={entry.location} onChange={(e) => updateJournalEntry(entry.id, (row) => ({ ...row, location: e.target.value }))} className={inputCls}>
-                            <option value="">Unallocated</option>
-                            {locations.map((location) => <option key={location} value={location}>{location}</option>)}
-                          </select></td>
-                          <td className="px-2 py-2"><div className="flex items-center justify-center gap-1">
-                            {entry.lines.length > 2 && <button type="button" aria-label={`Remove line ${lineIndex + 1}`} title="Remove line" onClick={() => updateJournalEntry(entry.id, (row) => ({ ...row, lines: row.lines.filter((item) => item.id !== line.id) }))} className="rounded p-1.5 text-rose-600 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950/40"><Trash2 className="h-3.5 w-3.5" /></button>}
-                            {isLastLine && <button type="button" aria-label={`Add line to entry ${entryIndex + 1}`} title="Add another line to this transaction" onClick={() => updateJournalEntry(entry.id, (row) => ({ ...row, lines: [...row.lines, newJournalLine()] }))} className="rounded p-1.5 text-blue-600 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-950/40"><Plus className="h-3.5 w-3.5" /></button>}
-                            {isLastLine && jeEntries.length > 1 && <button type="button" aria-label={`Remove entry ${entryIndex + 1}`} title="Remove transaction" onClick={() => setJeEntries((entries) => entries.filter((row) => row.id !== entry.id))} className="rounded p-1.5 text-rose-600 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950/40"><Trash2 className="h-3.5 w-3.5" /></button>}
-                          </div></td>
-                        </tr>
-                      );
-                    });
-                  })}
-                </tbody>
-              </table>
-            </div>
+                ))}
+              </tbody>
+            </table>
           </div>
 
-          <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-[#1E3552] bg-white/95 p-4 shadow-lg backdrop-blur dark:bg-[#0E1C2E]/95">
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-700 dark:text-[#E6EEF8]">
-              <span>{jeEnteredCount} {jeEnteredCount === 1 ? 'transaction' : 'transactions'}</span>
-              <span>Total debits <strong className="font-mono">${jeDr.toFixed(2)}</strong></span>
-              <span>Total credits <strong className="font-mono">${jeCr.toFixed(2)}</strong></span>
-              <span className={jeBalanced ? 'font-semibold text-emerald-600 dark:text-[#4ADE80]' : 'font-semibold text-amber-600 dark:text-amber-300'}>
-                {jeBalanced ? 'Ready to post' : 'Complete and balance every entry to post'}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setJeLines([...jeLines, { account: '', debit: '', credit: '', memo: '' }])}
+              className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add Line
+            </button>
+            <div className="flex items-center gap-4 text-sm text-slate-700 dark:text-[#E6EEF8]">
+              <span>Debits: <strong className="font-mono">${jeDr.toFixed(2)}</strong></span>
+              <span>Credits: <strong className="font-mono">${jeCr.toFixed(2)}</strong></span>
+              <span className={jeBalanced ? 'text-emerald-600 dark:text-[#4ADE80] font-semibold' : 'text-rose-600 dark:text-[#F87171] font-semibold'}>
+                {jeBalanced ? 'Balanced' : `Diff: $${Math.abs(jeDr - jeCr).toFixed(2)}`}
               </span>
+              {canEdit && (
+                <button
+                  type="submit"
+                  disabled={!jeBalanced}
+                  className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40"
+                >
+                  Post Journal Entry
+                </button>
+              )}
             </div>
-            {canEdit && <button type="submit" disabled={!jeBalanced} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40">Post {jeEnteredCount > 1 ? 'All Entries' : 'Journal Entry'}</button>}
           </div>
         </form>
       )}
@@ -961,7 +778,6 @@ export function AccountingView({
                 ['balance', 'Balance Sheet'],
                 ['trial', 'Trial Balance'],
                 ['cashflow', 'Cash Flow'],
-                ['ecl', 'IFRS 9 ECL'],
               ].map(([id, lbl]) => (
                 <button
                   key={id}
@@ -977,42 +793,32 @@ export function AccountingView({
               ))}
             </div>
             <div className="flex flex-wrap items-end gap-2">
-              {finTab !== 'balance' && finTab !== 'trial' && finTab !== 'ecl' && (
+              {finTab !== 'balance' && finTab !== 'trial' && (
                 <div>
                   <label className={labelCls}>From</label>
                   <input type="date" value={finFrom} onChange={(e) => setFinFrom(e.target.value)} className={inputCls} />
                 </div>
               )}
               <div>
-                <label className={labelCls}>{finTab === 'balance' || finTab === 'trial' || finTab === 'ecl' ? 'As Of' : 'To'}</label>
+                <label className={labelCls}>{finTab === 'balance' || finTab === 'trial' ? 'As Of' : 'To'}</label>
                 <input type="date" value={finTo} onChange={(e) => setFinTo(e.target.value)} className={inputCls} />
               </div>
               <button onClick={() => loadFinancials(finTab)} className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white">
                 Generate
               </button>
-              {finData && ['income', 'balance', 'cashflow', 'ecl'].includes(finTab) && (
-                <>
-                  <button onClick={exportFinancialCsv} className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]">
-                    <Download className="w-3.5 h-3.5" /> CSV
-                  </button>
-                  <button onClick={exportFinancialPdf} className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]">
-                    <Printer className="w-3.5 h-3.5" /> PDF
-                  </button>
-                </>
-              )}
-              {canApprove && finTab === 'income' && (
+              {canApprove && (
                 <button
                   onClick={() => setCloseOpen(true)}
                   className="flex items-center gap-1.5 px-3 py-2 text-sm font-semibold rounded-lg bg-amber-50 dark:bg-[#3D2812] text-amber-700 dark:text-[#FBBF24] border border-amber-300 dark:border-[#F2994A]/50"
                 >
-                  <Lock className="w-3.5 h-3.5" /> Year-End Close
+                  <Lock className="w-3.5 h-3.5" /> Close Period to 3200
                 </button>
               )}
             </div>
           </div>
 
           {finData && finTab === 'income' && (
-            <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4">
               <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-2">
                 <div className="flex items-center justify-between">
                   <h4 className="text-sm font-bold text-emerald-600 dark:text-[#4ADE80]">Income</h4>
@@ -1062,87 +868,6 @@ export function AccountingView({
             </div>
           )}
 
-          {finData && finTab === 'ecl' && (
-            <div className="space-y-4">
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100">
-                <div className="font-bold">Draft expected credit loss estimate · review before accounting use</div>
-                <div className="mt-1">This worksheet applies EAD × probability-weighted PD × LGD. Stage allocation currently uses days-past-due backstops; discounting and comparison of credit risk with initial recognition are not included. No journal is posted from this report.</div>
-                {!finData.configured && <div className="mt-1 font-semibold">Enter Stage 1 PD, Stage 2 lifetime PD, and LGD assumptions to calculate estimates.</div>}
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                {(finData.stage_totals || []).map((stage: any) => (
-                  <div key={stage.stage} className="rounded-xl border border-slate-200 bg-white p-4 dark:border-[#1E3552] dark:bg-[#0E1C2E]">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-[#8DA6C4]">Stage {stage.stage}</div>
-                    <div className="mt-1 text-lg font-bold text-slate-900 dark:text-white">{fmtMoney(stage.exposure)}</div>
-                    <div className="mt-0.5 text-xs text-slate-500 dark:text-[#8DA6C4]">{stage.loan_count} loans · {stage.ecl === null ? 'ECL needs policy inputs' : `ECL ${fmtMoney(stage.ecl)}`}</div>
-                  </div>
-                ))}
-              </div>
-
-              {isAdmin && (
-                <form onSubmit={saveEclPolicy} className="rounded-xl border border-slate-200 bg-white p-4 dark:border-[#1E3552] dark:bg-[#0E1C2E]">
-                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">ECL Policy Inputs</h3>
-                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8DA6C4]">Editable starting point. Use assumptions approved for your institution.</p>
-                    </div>
-                    <button type="submit" disabled={eclPolicyBusy} className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60">{eclPolicyBusy ? 'Saving…' : 'Save assumptions'}</button>
-                  </div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                    {[
-                      ['stage_2_days_past_due', 'Stage 2 DPD threshold'],
-                      ['stage_3_days_past_due', 'Stage 3 DPD threshold'],
-                      ['stage_1_pd_12m', 'Stage 1 12-month PD (%)'],
-                      ['stage_2_pd_lifetime', 'Stage 2 lifetime PD (%)'],
-                      ['lgd', 'Loss Given Default (%)'],
-                    ].map(([key, label]) => (
-                      <div key={key}>
-                        <label className={labelCls}>{label}</label>
-                        <input type="number" min="0" max={key.includes('days') ? '730' : '100'} step={key.includes('days') ? '1' : '0.01'} value={eclPolicyForm[key] ?? ''} required={!key.includes('days')}
-                          onChange={(event) => setEclPolicyForm({ ...eclPolicyForm, [key]: event.target.value === '' ? '' : Number(event.target.value) })} className={inputCls} />
-                      </div>
-                    ))}
-                  </div>
-                  <div className="mt-4 overflow-x-auto">
-                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-[#8DA6C4]">Forward-looking scenarios · weights must total 100%</div>
-                      <button type="button" onClick={() => setEclPolicyForm({ ...eclPolicyForm, scenarios: [...eclPolicyForm.scenarios, { name: `Scenario ${eclPolicyForm.scenarios.length + 1}`, weight_pct: 0, pd_multiplier: 1 }] })} disabled={eclPolicyForm.scenarios.length >= 10} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold text-blue-600 hover:bg-blue-50 disabled:opacity-50 dark:text-blue-300 dark:hover:bg-blue-500/10"><Plus className="h-3 w-3" /> Add scenario</button>
-                    </div>
-                    <table className="w-full min-w-[480px] text-xs">
-                      <thead><tr className="text-left text-slate-500 dark:text-[#8DA6C4]"><th className="py-1 pr-3">Scenario</th><th className="py-1 pr-3">Weight (%)</th><th className="py-1 pr-3">PD multiplier</th><th className="py-1" /></tr></thead>
-                      <tbody>{(eclPolicyForm.scenarios || []).map((scenario: any, index: number) => (
-                        <tr key={scenario.name} className="border-t border-slate-100 dark:border-[#1E3552]">
-                          <td className="py-1.5 pr-3"><input type="text" maxLength={40} value={scenario.name} onChange={(event) => setEclPolicyForm({ ...eclPolicyForm, scenarios: eclPolicyForm.scenarios.map((item: any, i: number) => i === index ? { ...item, name: event.target.value } : item) })} className={`${inputCls} max-w-48`} /></td>
-                          <td className="py-1.5 pr-3"><input type="number" min="0" max="100" step="0.01" value={scenario.weight_pct} onChange={(event) => setEclPolicyForm({ ...eclPolicyForm, scenarios: eclPolicyForm.scenarios.map((item: any, i: number) => i === index ? { ...item, weight_pct: Number(event.target.value) } : item) })} className={`${inputCls} max-w-40`} /></td>
-                          <td className="py-1.5 pr-3"><input type="number" min="0" max="10" step="0.01" value={scenario.pd_multiplier} onChange={(event) => setEclPolicyForm({ ...eclPolicyForm, scenarios: eclPolicyForm.scenarios.map((item: any, i: number) => i === index ? { ...item, pd_multiplier: Number(event.target.value) } : item) })} className={`${inputCls} max-w-40`} /></td>
-                          <td className="py-1.5 text-right"><button type="button" disabled={eclPolicyForm.scenarios.length <= 1} onClick={() => setEclPolicyForm({ ...eclPolicyForm, scenarios: eclPolicyForm.scenarios.filter((_item: any, i: number) => i !== index) })} title="Remove scenario" className="rounded p-1 text-rose-600 hover:bg-rose-50 disabled:opacity-30 dark:text-rose-300 dark:hover:bg-rose-500/10"><Trash2 className="h-3.5 w-3.5" /></button></td>
-                        </tr>
-                      ))}</tbody>
-                    </table>
-                  </div>
-                </form>
-              )}
-
-              <DataTable<any>
-                rowKey={(row) => row.loan_id}
-                rows={finData.rows || []}
-                exportName="ifrs9_ecl_estimate"
-                columns={[
-                  { key: 'stage', label: 'Stage', render: (row) => `Stage ${row.stage}` },
-                  { key: 'loan_no', label: 'Loan #' },
-                  { key: 'client', label: 'Client' },
-                  { key: 'location', label: 'Location' },
-                  { key: 'days_past_due', label: 'Days Past Due', align: 'right' },
-                  { key: 'exposure', label: 'Exposure', align: 'right', render: (row) => fmtMoney(row.exposure), csvValue: (row) => (row.exposure / 100).toFixed(2) },
-                  { key: 'weighted_pd_pct', label: 'Weighted PD', align: 'right', render: (row) => row.weighted_pd_pct === null ? '—' : `${row.weighted_pd_pct.toFixed(2)}%` },
-                  { key: 'lgd_pct', label: 'LGD', align: 'right', render: (row) => row.lgd_pct === null ? '—' : `${row.lgd_pct.toFixed(2)}%` },
-                  { key: 'ecl', label: 'ECL Estimate', align: 'right', render: (row) => row.ecl === null ? '—' : fmtMoney(row.ecl), csvValue: (row) => row.ecl === null ? '' : (row.ecl / 100).toFixed(2) },
-                ]}
-              />
-            </div>
-          )}
-
           {finData && finTab === 'income_loc' && (
             <div className="space-y-3">
               {finData.reconciliation && (
@@ -1184,71 +909,38 @@ export function AccountingView({
                 </div>
                 <span className="text-slate-400 font-normal">Click any account row for full GL ledger</span>
               </div>
-              <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4">
                 <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-2">
                   <h4 className="text-sm font-bold text-blue-600 dark:text-[#60A5FA]">Assets</h4>
-                  {[
-                    { label: 'Current Assets', rows: finData.current_assets || [], total: finData.total_current_assets },
-                    { label: 'Non-current Assets', rows: finData.non_current_assets || [], total: finData.total_non_current_assets },
-                  ].map((group) => (
-                    <div key={group.label} className="space-y-1.5">
-                      <h5 className="pt-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{group.label}</h5>
-                      {group.rows.map((a: any) => (
-                        <button
-                          type="button"
-                          key={a.code}
-                          onClick={() => openAccountLedger(a.code, yearStart, finTo)}
-                          className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
-                        >
-                          <span className="text-slate-800 dark:text-[#E6EEF8]">{a.code} - {a.name}</span>
-                          <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(a.debit - a.credit)}</span>
-                        </button>
-                      ))}
-                      <div className="flex justify-between text-sm font-medium text-slate-700 dark:text-slate-200 pt-1">
-                        <span>Total {group.label}</span>
-                        <span className="font-mono tabular-nums">{fmtMoney(group.total)}</span>
-                      </div>
-                    </div>
+                  {(finData.assets || []).map((a: any) => (
+                    <button
+                      type="button"
+                      key={a.code}
+                      onClick={() => openAccountLedger(a.code, yearStart, finTo)}
+                      className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
+                    >
+                      <span className="text-slate-800 dark:text-[#E6EEF8]">{a.code} - {a.name}</span>
+                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(a.debit - a.credit)}</span>
+                    </button>
                   ))}
                   <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2">
                     <span>Total Assets</span>
                     <span className="font-mono tabular-nums">{fmtMoney(finData.total_assets)}</span>
                   </div>
                 </div>
-
                 <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-2">
-                  <h4 className="text-sm font-bold text-amber-600 dark:text-[#FBBF24]">Liabilities</h4>
-                  {[
-                    { label: 'Current Liabilities', rows: finData.current_liabilities || [], total: finData.total_current_liabilities },
-                    { label: 'Non-current Liabilities', rows: finData.non_current_liabilities || [], total: finData.total_non_current_liabilities },
-                  ].map((group) => (
-                    <div key={group.label} className="space-y-1.5">
-                      <h5 className="pt-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{group.label}</h5>
-                      {group.rows.map((a: any) => (
-                        <button
-                          type="button"
-                          key={a.code}
-                          onClick={() => openAccountLedger(a.code, yearStart, finTo)}
-                          className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
-                        >
-                          <span className="text-slate-800 dark:text-[#E6EEF8]">{a.code} - {a.name}</span>
-                          <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(a.credit - a.debit)}</span>
-                        </button>
-                      ))}
-                      <div className="flex justify-between text-sm font-medium text-slate-700 dark:text-slate-200 pt-1">
-                        <span>Total {group.label}</span>
-                        <span className="font-mono tabular-nums">{fmtMoney(group.total)}</span>
-                      </div>
-                    </div>
+                  <h4 className="text-sm font-bold text-amber-600 dark:text-[#FBBF24]">Liabilities &amp; Equity</h4>
+                  {(finData.liabilities || []).map((a: any) => (
+                    <button
+                      type="button"
+                      key={a.code}
+                      onClick={() => openAccountLedger(a.code, yearStart, finTo)}
+                      className="w-full flex justify-between text-sm py-1.5 px-1.5 -mx-1.5 rounded hover:bg-slate-50 dark:hover:bg-[#14263D] border-b border-slate-100 dark:border-[#172C47] text-left"
+                    >
+                      <span className="text-slate-800 dark:text-[#E6EEF8]">{a.code} - {a.name}</span>
+                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(a.credit - a.debit)}</span>
+                    </button>
                   ))}
-                  <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2">
-                    <span>Total Liabilities</span>
-                    <span className="font-mono tabular-nums">{fmtMoney(finData.total_liabilities)}</span>
-                  </div>
-                </div>
-
-                <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-4 space-y-2">
-                  <h4 className="text-sm font-bold text-emerald-600 dark:text-[#4ADE80]">Equity</h4>
                   {(finData.equity || []).map((a: any) => (
                     <button
                       type="button"
@@ -1261,18 +953,13 @@ export function AccountingView({
                     </button>
                   ))}
                   <div className="flex justify-between text-sm py-1.5 border-b border-slate-100 dark:border-[#172C47] text-emerald-600 dark:text-[#4ADE80]">
-                    <span>Profit or Loss for the Year</span>
+                    <span>Current Unclosed Net Income</span>
                     <span className="font-mono tabular-nums">{fmtMoney(finData.profit_loss_current)}</span>
                   </div>
                   <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2">
-                    <span>Total Equity</span>
-                    <span className="font-mono tabular-nums">{fmtMoney(finData.total_equity)}</span>
+                    <span>Total Liabilities &amp; Equity</span>
+                    <span className="font-mono tabular-nums">{fmtMoney(finData.total_liabilities_and_equity)}</span>
                   </div>
-                </div>
-
-                <div className="flex justify-between rounded-xl border border-slate-200 dark:border-[#1E3552] bg-slate-50 dark:bg-[#14263D] px-4 py-3 font-bold text-slate-900 dark:text-white">
-                  <span>Total Liabilities &amp; Equity</span>
-                  <span className="font-mono tabular-nums">{fmtMoney(finData.total_liabilities_and_equity)}</span>
                 </div>
               </div>
             </div>
@@ -1321,48 +1008,39 @@ export function AccountingView({
           )}
 
           {finData && finTab === 'cashflow' && (
-            <div className="max-w-5xl rounded-xl border border-slate-200 bg-white p-5 dark:border-[#1E3552] dark:bg-[#0E1C2E]">
-              <div className="space-y-5">
-                <div className="flex justify-between gap-4 border-b border-slate-200 pb-3 text-sm dark:border-[#1E3552]">
-                  <span className="font-semibold text-slate-800 dark:text-slate-100">Opening Cash</span>
-                  <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-white">{fmtMoney(finData.opening_cash)}</span>
+            <div className="bg-white dark:bg-[#0E1C2E] border border-slate-200 dark:border-[#1E3552] rounded-xl p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#09131F] border border-slate-200 dark:border-[#1E3552]">
+                  <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">Opening Cash</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(finData.opening_cash)}</div>
                 </div>
-
-                <section>
-                  <h4 className="mb-2 text-sm font-bold text-emerald-600 dark:text-[#4ADE80]">Cash Inflows</h4>
-                  {(finData.inflows || []).length ? (finData.inflows || []).map((line: any, index: number) => (
-                    <div key={`${line.description}-${index}`} className="flex justify-between gap-4 border-b border-slate-100 py-2 text-sm dark:border-[#172C47]">
-                      <span className="text-slate-700 dark:text-[#E6EEF8]">{line.description}</span>
-                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(line.amount)}</span>
-                    </div>
-                  )) : <p className="py-2 text-xs text-slate-400">No cash inflows in this period.</p>}
-                  <div className="flex justify-between gap-4 border-b border-slate-200 py-2 text-sm font-semibold dark:border-[#1E3552]">
-                    <span>Total Cash Inflows</span>
-                    <span className="font-mono tabular-nums">{fmtMoney(cashFlowTotalInflows)}</span>
-                  </div>
-                </section>
-
-                <section>
-                  <h4 className="mb-2 text-sm font-bold text-rose-600 dark:text-[#F87171]">Cash Outflows</h4>
-                  {(finData.outflows || []).length ? (finData.outflows || []).map((line: any, index: number) => (
-                    <div key={`${line.description}-${index}`} className="flex justify-between gap-4 border-b border-slate-100 py-2 text-sm dark:border-[#172C47]">
-                      <span className="text-slate-700 dark:text-[#E6EEF8]">{line.description}</span>
-                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">{fmtMoney(line.amount)}</span>
-                    </div>
-                  )) : <p className="py-2 text-xs text-slate-400">No cash outflows in this period.</p>}
-                  <div className="flex justify-between gap-4 border-b border-slate-200 py-2 text-sm font-semibold dark:border-[#1E3552]">
-                    <span>Total Cash Outflows</span>
-                    <span className="font-mono tabular-nums">{fmtMoney(cashFlowTotalOutflows)}</span>
-                  </div>
-                </section>
-
-                <div className="flex justify-between gap-4 rounded-lg bg-blue-50 px-3 py-2.5 text-sm font-semibold text-blue-700 dark:bg-[#14263D] dark:text-[#93C5FD]">
-                  <span>Net Change in Cash</span>
-                  <span className="font-mono tabular-nums">{fmtMoney(finData.net_change_in_cash)}</span>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#09131F] border border-slate-200 dark:border-[#1E3552]">
+                  <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">Net Change in Cash</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-blue-600 dark:text-[#60A5FA]">{fmtMoney(finData.net_change_in_cash)}</div>
                 </div>
-                <div className="flex justify-between gap-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-3 text-base font-bold text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-[#4ADE80]">
-                  <span>Closing Cash</span>
-                  <span className="font-mono tabular-nums">{fmtMoney(finData.closing_cash)}</span>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#09131F] border border-slate-200 dark:border-[#1E3552]">
+                  <div className="text-xs text-slate-500 dark:text-[#8DA6C4]">Closing Cash</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-[#4ADE80]">{fmtMoney(finData.closing_cash)}</div>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-4">
+                <div>
+                  <h4 className="text-sm font-bold text-emerald-600 dark:text-[#4ADE80] mb-2">Cash Inflows</h4>
+                  {(finData.inflows || []).map((l: any) => (
+                    <div key={l.description} className="flex justify-between text-sm py-1.5 border-b border-slate-100 dark:border-[#172C47]">
+                      <span>{l.description}</span>
+                      <span className="font-mono tabular-nums">{fmtMoney(l.amount)}</span>
+                    </div>
+                  ))}
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-rose-600 dark:text-[#F87171] mb-2">Cash Outflows</h4>
+                  {(finData.outflows || []).map((l: any) => (
+                    <div key={l.description} className="flex justify-between text-sm py-1.5 border-b border-slate-100 dark:border-[#172C47]">
+                      <span>{l.description}</span>
+                      <span className="font-mono tabular-nums">{fmtMoney(l.amount)}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -1377,7 +1055,7 @@ export function AccountingView({
             <button
               onClick={() => {
                 setCoaEdit(null);
-                setCoaForm({ code: nextGLCodePreview(accounts, 'Expense'), name: '', type: 'Expense', is_control: false, balance_sheet_classification: 'Current' });
+                setCoaForm({ code: '', name: '', type: 'Expense', is_control: false });
                 setCoaModal(true);
               }}
               className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
@@ -1405,7 +1083,6 @@ export function AccountingView({
               },
               { key: 'name', label: 'Account Name' },
               { key: 'type', label: 'Type' },
-              { key: 'balance_sheet_classification', label: 'Balance Sheet Class', render: (r) => r.balance_sheet_classification || '—' },
               { key: 'is_control', label: 'Control', render: (r) => (r.is_control ? 'Yes' : 'No') },
             ]}
             renderActions={(a) => (
@@ -1419,13 +1096,7 @@ export function AccountingView({
                 <button
                   onClick={() => {
                     setCoaEdit(a);
-                    setCoaForm({
-                      code: a.code,
-                      name: a.name,
-                      type: a.type,
-                      is_control: Boolean(a.is_control),
-                      balance_sheet_classification: a.balance_sheet_classification || 'Current',
-                    });
+                    setCoaForm({ code: a.code, name: a.name, type: a.type, is_control: Boolean(a.is_control) });
                     setCoaModal(true);
                   }}
                   className="px-2.5 py-1 text-xs rounded bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]"
@@ -1480,7 +1151,6 @@ export function AccountingView({
             searchPlaceholder="Search manual ledger postings..."
             columns={[
               { key: 'date', label: 'Date' },
-              { key: 'batch_name', label: 'Batch Name' },
               { key: 'description', label: 'Description' },
               { key: 'account', label: 'Account' },
               { key: 'location', label: 'Location' },
@@ -1508,14 +1178,10 @@ export function AccountingView({
               <label className={labelCls}>Year *</label>
               <input required type="number" value={bYear} onChange={(e) => setBYear(e.target.value)} className={inputCls} />
             </div>
-            <div className="sm:col-span-2 flex flex-wrap gap-2">
-              <CsvImportMenu
-                label="Import Budget CSV"
-                templateName="annual_budget_template.csv"
-                templateHeaders={['section', 'label', 'recon_source', ...MONTHS.map((month) => month.toLowerCase())]}
-                onImport={handleImportBudgetCsv}
-              />
-            </div>
+            <label className="flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1] cursor-pointer">
+              <Upload className="w-3.5 h-3.5" /> Import CSV
+              <input type="file" accept=".csv" onChange={handleImportBudgetCsv} className="hidden" />
+            </label>
           </div>
 
           <div className="overflow-x-auto border border-slate-200 dark:border-[#1E3552] rounded-lg">
@@ -1644,8 +1310,14 @@ export function AccountingView({
       <Modal open={coaModal} title={coaEdit ? 'Edit Account' : 'Create GL Account'} onClose={() => setCoaModal(false)} widthClass="max-w-md">
         <form onSubmit={saveAccount} className="space-y-3">
           <div>
-            <label className={labelCls}>GL Code (auto-generated)</label>
-            <input required value={coaForm.code} readOnly className={`${inputCls} font-mono font-semibold`} />
+            <label className={labelCls}>{coaEdit ? 'Code *' : 'GL account code (auto-assigned)'}</label>
+            <input
+              required={Boolean(coaEdit)}
+              readOnly={!coaEdit}
+              value={coaForm.code}
+              onChange={(e) => setCoaForm({ ...coaForm, code: e.target.value })}
+              className={inputCls}
+            />
           </div>
           <div>
             <label className={labelCls}>Name *</label>
@@ -1653,21 +1325,7 @@ export function AccountingView({
           </div>
           <div>
             <label className={labelCls}>Type</label>
-            <select
-              value={coaForm.type}
-              onChange={(e) => {
-                const type = e.target.value;
-                setCoaForm({
-                  ...coaForm,
-                  type,
-                  code:
-                    coaEdit && type === coaEdit.type
-                      ? coaEdit.code
-                      : nextGLCodePreview(accounts, type),
-                });
-              }}
-              className={inputCls}
-            >
+            <select value={coaForm.type} onChange={(e) => setCoaForm({ ...coaForm, type: e.target.value })} className={inputCls}>
               <option value="Asset">Asset</option>
               <option value="Liability">Liability</option>
               <option value="Equity">Equity</option>
@@ -1675,19 +1333,6 @@ export function AccountingView({
               <option value="Expense">Expense</option>
             </select>
           </div>
-          {(coaForm.type === 'Asset' || coaForm.type === 'Liability') && (
-            <div>
-              <label className={labelCls}>Balance Sheet Classification</label>
-              <select
-                value={coaForm.balance_sheet_classification}
-                onChange={(e) => setCoaForm({ ...coaForm, balance_sheet_classification: e.target.value })}
-                className={inputCls}
-              >
-                <option value="Current">Current</option>
-                <option value="Non-current">Non-current</option>
-              </select>
-            </div>
-          )}
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={() => setCoaModal(false)} className="px-4 py-2 text-sm rounded-lg bg-slate-100 dark:bg-[#14263D] text-slate-700 dark:text-[#CBD5E1]">Cancel</button>
             <button type="submit" className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white">Save Account</button>
@@ -1763,7 +1408,6 @@ export function AccountingView({
             emptyText="No journal movements recorded in this date range."
             columns={[
               { key: 'entry_date', label: 'Date' },
-              { key: 'batch_name', label: 'Batch Name', render: (r) => r.batch_name || '-' },
               { key: 'reference', label: 'Reference', render: (r) => <span className="font-mono text-xs">{r.reference || `JE-${r.journal_id}`}</span> },
               { key: 'source_type', label: 'Source', render: (r) => <span className="capitalize">{(r.source_type || 'manual').replace(/_/g, ' ')}</span> },
               { key: 'description', label: 'Description', render: (r) => r.memo ? `${r.description} (${r.memo})` : r.description },
@@ -1781,22 +1425,14 @@ export function AccountingView({
         </div>
       </Modal>
 
-      <Modal open={closeOpen} title="Year-End Close" onClose={() => setCloseOpen(false)} widthClass="max-w-lg">
-        <form onSubmit={handleYearEndClose} className="space-y-4">
-          <div>
-            <label className={labelCls}>Financial year to close</label>
-            <input type="number" min="1900" max={today.slice(0, 4)} step="1" value={closeYear} onChange={(e) => setCloseYear(e.target.value)} className={inputCls} required />
-            <p className="mt-1 text-xs text-slate-500 dark:text-[#8DA6C4]">Closing date: {/^\d{4}$/.test(closeYear) ? `${closeYear}-12-31` : 'enter a 4-digit year'}</p>
-          </div>
-          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-relaxed text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-            This posts the year’s net profit or loss to account 3100 Retained Earnings, clears the year’s Income and Expense balances, and prevents later journal entries dated in the closed year. A financial year can only be closed after 31 December.
-          </div>
-          <div className="flex justify-end gap-2 pt-1">
-            <button type="button" onClick={() => setCloseOpen(false)} className="rounded-lg bg-slate-100 px-4 py-2 text-sm font-medium text-slate-700 dark:bg-[#14263D] dark:text-[#CBD5E1]">Cancel</button>
-            <button type="submit" disabled={!closeYearValid || closeBusy} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40">{closeBusy ? 'Closing…' : 'Close Financial Year'}</button>
-          </div>
-        </form>
-      </Modal>
+      <ConfirmModal
+        open={closeOpen}
+        title="Close Period to Profit & Loss Account (3200)"
+        message={`Post a closing journal entry on ${finTo} transferring all Income & Expense balances from ${finFrom} to ${finTo} into Equity Account 3200?`}
+        confirmLabel="Close Period"
+        onConfirm={handleClosePeriod}
+        onCancel={() => setCloseOpen(false)}
+      />
     </div>
   );
 }

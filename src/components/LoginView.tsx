@@ -1,16 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, ShieldQuestion, User as UserIcon, Sun, Moon, AlertTriangle, Monitor, LogOut } from 'lucide-react';
+import { Lock, ShieldQuestion, User as UserIcon, Sun, Moon, AlertTriangle, Monitor, LogOut, Eye, EyeOff, CheckCircle2 } from 'lucide-react';
 import { apiFetch, PermissionMatrix, setAuthToken, User } from '../lib/api';
 import { inputCls, labelCls, Modal } from './ui/Common';
 
 export function LoginView({
   companyName,
   theme,
+  initialNotice,
   onToggleTheme,
   onSuccess,
 }: {
   companyName: string;
   theme?: 'light' | 'dark';
+  initialNotice?: string;
   onToggleTheme?: () => void;
   onSuccess: (
     user: User,
@@ -20,7 +22,12 @@ export function LoginView({
 }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState(initialNotice || '');
+  useEffect(() => {
+    if (initialNotice) setNotice(initialNotice);
+  }, [initialNotice]);
   const [busy, setBusy] = useState(false);
 
   // Forgot password modal
@@ -28,12 +35,16 @@ export function LoginView({
   const [fpUser, setFpUser] = useState('');
   const [fpQuestion, setFpQuestion] = useState<string | null>(null);
   const [fpAnswer, setFpAnswer] = useState('');
+  const [showFpAnswer, setShowFpAnswer] = useState(false);
   const [fpNewPass, setFpNewPass] = useState('');
+  const [fpConfirmPass, setFpConfirmPass] = useState('');
   const [fpMsg, setFpMsg] = useState('');
+  const [fpBusy, setFpBusy] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     setBusy(true);
     try {
       const data = await apiFetch<{
@@ -57,38 +68,52 @@ export function LoginView({
 
   const fetchSecurityQuestion = async () => {
     setFpMsg('');
+    setFpBusy(true);
     try {
       const data = await apiFetch<{ question: string }>('/api/auth/forgot-password/question', {
         method: 'POST',
-        json: { username: fpUser },
+        json: { username: fpUser.trim() },
       });
       setFpQuestion(data.question);
     } catch (err) {
-      setFpMsg(err instanceof Error ? err.message : 'User not found.');
+      setFpMsg(err instanceof Error ? err.message : 'Unable to look up recovery question.');
+    } finally {
+      setFpBusy(false);
     }
   };
 
   const submitForgotReset = async (e: React.FormEvent) => {
     e.preventDefault();
     setFpMsg('');
+    if (fpNewPass !== fpConfirmPass) {
+      setFpMsg('New passwords do not match.');
+      return;
+    }
+    setFpBusy(true);
     try {
       await apiFetch('/api/auth/forgot-password/reset', {
         method: 'POST',
-        json: { username: fpUser, answer: fpAnswer, new_password: fpNewPass },
+        json: { username: fpUser.trim(), answer: fpAnswer, new_password: fpNewPass },
       });
       setForgotOpen(false);
       setFpQuestion(null);
       setFpAnswer('');
       setFpNewPass('');
-      setUsername(fpUser);
+      setFpConfirmPass('');
+      setShowFpAnswer(false);
+      setUsername(fpUser.trim());
+      setPassword('');
       setError('');
+      setNotice('Password reset successfully. Sign in with your new password.');
     } catch (err) {
       setFpMsg(err instanceof Error ? err.message : 'Reset failed.');
+    } finally {
+      setFpBusy(false);
     }
   };
 
   return (
-    <div className="min-h-screen min-h-[100dvh] bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4 relative">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4 relative">
       {onToggleTheme && (
         <button
           type="button"
@@ -115,6 +140,12 @@ export function LoginView({
         </div>
 
         <form onSubmit={handleLogin} className="p-6 space-y-4">
+          {notice && (
+            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-xs text-emerald-800 dark:bg-emerald-950/60 dark:border-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
           {error && (
             <div className="p-3 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-800 dark:bg-rose-950/60 dark:border-rose-800 dark:text-rose-200">
               {error}
@@ -141,14 +172,22 @@ export function LoginView({
             <div className="relative">
               <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Enter password"
-                className={`${inputCls} pl-9`}
+                className={`${inputCls} pl-9 pr-9`}
                 required
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
           </div>
           <button
@@ -159,12 +198,24 @@ export function LoginView({
             {busy ? 'Signing in...' : 'Sign In'}
           </button>
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-1">
-            <span>Initial admin: admin / admin123</span>
+            <button
+              type="button"
+              onClick={() => {
+                window.location.hash = '#portal';
+              }}
+              className="text-emerald-600 dark:text-emerald-400 hover:underline"
+            >
+              Borrower portal
+            </button>
             <button
               type="button"
               onClick={() => {
                 setFpUser(username);
                 setFpQuestion(null);
+                setFpAnswer('');
+                setFpNewPass('');
+                setFpConfirmPass('');
+                setShowFpAnswer(false);
                 setFpMsg('');
                 setForgotOpen(true);
               }}
@@ -211,9 +262,10 @@ export function LoginView({
                 <button
                   type="button"
                   onClick={fetchSecurityQuestion}
-                  className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 text-white"
+                  disabled={fpBusy || !fpUser.trim()}
+                  className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 text-white disabled:opacity-60"
                 >
-                  Look Up Question
+                  {fpBusy ? 'Checking...' : 'Look Up Question'}
                 </button>
               </div>
             </>
@@ -225,22 +277,46 @@ export function LoginView({
               </div>
               <div>
                 <label className={labelCls}>Your Answer</label>
+                <div className="relative">
+                  <input
+                    type={showFpAnswer ? 'text' : 'password'}
+                    autoComplete="off"
+                    value={fpAnswer}
+                    onChange={(e) => setFpAnswer(e.target.value)}
+                    className={`${inputCls} pr-9`}
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowFpAnswer((v) => !v)}
+                    aria-label={showFpAnswer ? 'Hide answer' : 'Show answer'}
+                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                  >
+                    {showFpAnswer ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className={labelCls}>New Password (min 8 chars, upper/lower/number)</label>
                 <input
-                  type="text"
-                  value={fpAnswer}
-                  onChange={(e) => setFpAnswer(e.target.value)}
+                  type="password"
+                  autoComplete="new-password"
+                  value={fpNewPass}
+                  onChange={(e) => setFpNewPass(e.target.value)}
                   className={inputCls}
+                  minLength={8}
                   required
                 />
               </div>
               <div>
-                <label className={labelCls}>New Password (min 6 chars)</label>
+                <label className={labelCls}>Confirm New Password</label>
                 <input
                   type="password"
-                  value={fpNewPass}
-                  onChange={(e) => setFpNewPass(e.target.value)}
+                  autoComplete="new-password"
+                  value={fpConfirmPass}
+                  onChange={(e) => setFpConfirmPass(e.target.value)}
                   className={inputCls}
-                  minLength={6}
+                  minLength={8}
                   required
                 />
               </div>
@@ -254,9 +330,10 @@ export function LoginView({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 text-white"
+                  disabled={fpBusy}
+                  className="px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 text-white disabled:opacity-60"
                 >
-                  Reset Password
+                  {fpBusy ? 'Resetting...' : 'Reset Password'}
                 </button>
               </div>
             </form>
@@ -379,7 +456,7 @@ export function AccountSecurityModal({
             <div>
               <div className="font-semibold">Default administrator password is active</div>
               <div className="mt-0.5 opacity-90">
-                Please replace the bootstrap password with a unique password of at least 6 characters.
+                Please replace the bootstrap password with a strong password (at least 8 characters with uppercase, lowercase, and a number).
               </div>
             </div>
           </div>
@@ -398,13 +475,13 @@ export function AccountSecurityModal({
             />
           </div>
           <div>
-            <label className={labelCls}>New Password (min 6 chars)</label>
+            <label className={labelCls}>New Password (min 8 chars, upper/lower/number)</label>
             <input
               type="password"
               value={newPass}
               onChange={(e) => setNewPass(e.target.value)}
               className={inputCls}
-              minLength={6}
+              minLength={8}
               required
             />
           </div>

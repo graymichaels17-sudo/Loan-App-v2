@@ -28,8 +28,11 @@ import {
   ChevronDown,
   ChevronRight,
   Plus,
+  Bell,
+  MessageCircle,
+  ClipboardList,
 } from 'lucide-react';
-import { apiFetch, canPerm, NavIntent, PermissionMatrix, setAuthToken, User } from './lib/api';
+import { apiFetch, canPerm, NavIntent, PermissionMatrix, setAuthToken, setUnauthorizedHandler, User } from './lib/api';
 import { Modal, ToastBanner } from './components/ui/Common';
 import { AccountSecurityModal, LoginView } from './components/LoginView';
 import { DashboardView } from './views/DashboardView';
@@ -47,6 +50,12 @@ import { FixedAssetsView } from './views/FixedAssetsView';
 import { TreasuryView } from './views/TreasuryView';
 import { CollateralView } from './views/CollateralView';
 import { AuditView } from './views/AuditView';
+import { CollectionsView } from './views/CollectionsView';
+import { BorrowerPortalView } from './views/BorrowerPortalView';
+import { CommunicationsView } from './views/CommunicationsView';
+import { ApplicationsView } from './views/ApplicationsView';
+import { ComplianceView } from './views/ComplianceView';
+import { LoanApplicationView } from './views/LoanApplicationView';
 
 type NavGroup =
   | 'Overview'
@@ -68,6 +77,9 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Executive Dashboard', group: 'Overview', icon: LayoutDashboard },
   { id: 'clients', label: 'Clients', group: 'Lending & Credit', icon: Users, modulePerm: 'Clients' },
   { id: 'loans', label: 'Loans & Schedule', group: 'Lending & Credit', icon: Landmark, modulePerm: 'Loans' },
+  { id: 'collections', label: 'Collections Cockpit', group: 'Lending & Credit', icon: AlertTriangle, modulePerm: 'Loans' },
+  { id: 'communications', label: 'Communications', group: 'Lending & Credit', icon: MessageCircle, modulePerm: 'Loans' },
+  { id: 'applications', label: 'Loan Applications', group: 'Lending & Credit', icon: ClipboardList, modulePerm: 'Loans' },
   { id: 'collateral', label: 'Collateral & LTV', group: 'Lending & Credit', icon: Shield, modulePerm: 'Collateral' },
   { id: 'rollovers', label: 'Rollovers', group: 'Lending & Credit', icon: RefreshCw, modulePerm: 'Rollovers' },
   { id: 'bad_debts', label: 'Bad Debts', group: 'Lending & Credit', icon: AlertTriangle, modulePerm: 'Bad Debts' },
@@ -78,6 +90,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'reports', label: 'Portfolio Reports', group: 'Finance & People', icon: BarChart3, modulePerm: 'Reports' },
   { id: 'payroll', label: 'Payroll & Leave', group: 'Finance & People', icon: Wallet, modulePerm: 'Payroll' },
   { id: 'audit', label: 'Audit Trail', group: 'Governance', icon: History, modulePerm: 'Audit' },
+  { id: 'compliance', label: 'Compliance & Approvals', group: 'Governance', icon: ShieldCheck, modulePerm: 'Audit' },
   { id: 'users', label: 'Users & Access', group: 'Governance', icon: ShieldCheck, adminOnly: true },
   { id: 'settings', label: 'Institution Settings', group: 'Governance', icon: Settings, adminOnly: true },
 ];
@@ -105,6 +118,8 @@ export function App() {
   const [activeSessionsCount, setActiveSessionsCount] = useState(1);
   const [company, setCompany] = useState<Record<string, string>>({});
   const [booting, setBooting] = useState(true);
+  const [lockNotice, setLockNotice] = useState('');
+  const lastActivityRef = useRef<number>(Date.now());
   const [activePage, setActivePage] = useState<string>(getHashPage);
   const [navIntent, setNavIntent] = useState<NavIntent | null>(null);
   const [securityModal, setSecurityModal] = useState(false);
@@ -115,11 +130,36 @@ export function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const quickCreateRef = useRef<HTMLDivElement>(null);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [notifications, setNotifications] = useState<Array<{
+    id: string;
+    severity: 'critical' | 'warning' | 'info';
+    title: string;
+    detail: string;
+    page: string;
+    tab?: string;
+  }>>([]);
+
+  useEffect(() => {
+    if (!user) return;
+    const loadNotifications = () => {
+      apiFetch<{ items: typeof notifications }>('/api/notifications')
+        .then((res) => setNotifications(res.items || []))
+        .catch(() => setNotifications([]));
+    };
+    loadNotifications();
+    const timer = window.setInterval(loadNotifications, 60_000);
+    return () => window.clearInterval(timer);
+  }, [user]);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = typeof window !== 'undefined' ? localStorage.getItem('mf_theme') : null;
     return saved === 'light' ? 'light' : 'dark';
   });
+  const portalMode = typeof window !== 'undefined' &&
+    (window.location.hash.toLowerCase() === '#portal' || window.location.pathname.toLowerCase() === '/portal');
+  const applicationMode = typeof window !== 'undefined' &&
+    (window.location.hash.toLowerCase() === '#apply' || window.location.pathname.toLowerCase() === '/apply');
 
   // Global Command Search (Ctrl+K)
   const [searchOpen, setSearchOpen] = useState(false);
@@ -153,6 +193,14 @@ export function App() {
   };
 
   useEffect(() => {
+    if (typeof window !== 'undefined' &&
+      (window.location.hash.toLowerCase() === '#portal' ||
+       window.location.pathname.toLowerCase() === '/portal' ||
+       window.location.hash.toLowerCase() === '#apply' ||
+       window.location.pathname.toLowerCase() === '/apply')) {
+      setBooting(false);
+      return;
+    }
     loadCompany();
     apiFetch<{
       user: User;
@@ -386,7 +434,7 @@ export function App() {
     return [...recordItems, ...actionMatches, ...navMatches];
   }, [searchQuery, searchResults, visibleNav, quickActions, theme, activeSessionsCount]);
 
-  const handleLogout = async () => {
+  const handleLogout = async (noticeMsg = '') => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -396,9 +444,76 @@ export function App() {
     setUser(null);
     setPerms({});
     setUsingDefaultPassword(false);
+    setLockNotice(noticeMsg);
     setActivePage('dashboard');
     if (typeof window !== 'undefined') window.location.hash = '#dashboard';
   };
+
+  useEffect(() => {
+    if (!user) {
+      setUnauthorizedHandler(null);
+      return;
+    }
+    const IDLE_LOCK_MS = 2 * 60 * 1000;
+    lastActivityRef.current = Date.now();
+    const markActive = () => {
+      lastActivityRef.current = Date.now();
+    };
+    let lastPing = Date.now();
+    const checkIdle = () => {
+      const now = Date.now();
+      const idleFor = now - lastActivityRef.current;
+      if (idleFor >= IDLE_LOCK_MS) {
+        void handleLogout('Session locked due to inactivity. Please sign in to continue.');
+        return;
+      }
+      if (idleFor < 60000 && now - lastPing >= 45000) {
+        lastPing = now;
+        apiFetch('/api/auth/me').catch(() => {});
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkIdle();
+      }
+    };
+    setUnauthorizedHandler((msg) => {
+      setAuthToken(null);
+      setUser(null);
+      setPerms({});
+      setUsingDefaultPassword(false);
+      setLockNotice(msg || 'Session locked due to inactivity. Please sign in to continue.');
+      setActivePage('dashboard');
+      if (typeof window !== 'undefined') window.location.hash = '#dashboard';
+    });
+    const events: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'pointerdown',
+      'keydown',
+      'input',
+      'wheel',
+      'scroll',
+      'touchstart',
+    ];
+    events.forEach((ev) => window.addEventListener(ev, markActive, { capture: true, passive: true }));
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(checkIdle, 15000);
+    return () => {
+      setUnauthorizedHandler(null);
+      events.forEach((ev) => window.removeEventListener(ev, markActive, { capture: true }));
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
+  }, [user]);
+
+  if (portalMode) {
+    return <BorrowerPortalView theme={theme} onToggleTheme={toggleTheme} />;
+  }
+
+  if (applicationMode) {
+    return <LoanApplicationView theme={theme} onToggleTheme={toggleTheme} />;
+  }
 
   if (booting) {
     return (
@@ -413,13 +528,15 @@ export function App() {
       <LoginView
         companyName={company.company_name || 'Microfinance Manager'}
         theme={theme}
+        initialNotice={lockNotice}
         onToggleTheme={toggleTheme}
         onSuccess={(u, p, meta) => {
+          setLockNotice('');
           setUser(u);
           setPerms(p);
           setUsingDefaultPassword(Boolean(meta?.using_default_password));
           setActiveSessionsCount(meta?.active_sessions_count || 1);
-          navigateTo(getHashPage());
+          navigateTo('dashboard');
         }}
       />
     );
@@ -440,10 +557,10 @@ export function App() {
   };
 
   return (
-    <div className="h-dvh min-h-[100dvh] w-full overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+    <div className="h-screen overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex print:h-auto print:overflow-visible print:block print:bg-white">
       {/* Desktop Left Sidebar */}
       <aside
-        className={`hidden lg:flex flex-col shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 transition-all duration-200 no-print ${
+        className={`hidden md:flex flex-col shrink-0 h-full overflow-y-auto bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 transition-all duration-200 no-print ${
           collapsed ? 'w-[68px]' : 'w-60'
         }`}
       >
@@ -535,7 +652,7 @@ export function App() {
                   )}
                 </button>
                 <button
-                  onClick={handleLogout}
+                  onClick={() => handleLogout()}
                   className="flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60"
                 >
                   <LogOut className="w-3.5 h-3.5" /> Out
@@ -555,7 +672,7 @@ export function App() {
                 )}
               </button>
               <button
-                onClick={handleLogout}
+                onClick={() => handleLogout()}
                 title="Sign Out"
                 className="p-2 rounded-lg text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/60"
               >
@@ -568,7 +685,7 @@ export function App() {
 
       {/* Mobile Drawer */}
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-50 md:hidden flex">
           <div
             className="fixed inset-0 bg-slate-950/60"
             onClick={() => setMobileNavOpen(false)}
@@ -619,7 +736,7 @@ export function App() {
       )}
 
       {/* Main Column */}
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col print:block print:h-auto print:overflow-visible">
         {/* 3-Zone Top Contextual Bar */}
         <header className="h-14 shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 md:px-6 flex items-center justify-between gap-4 no-print">
           {/* Left: Collapse + Breadcrumb */}
@@ -627,7 +744,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-1.5 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="md:hidden p-1.5 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Menu className="w-4 h-4" />
             </button>
@@ -635,7 +752,7 @@ export function App() {
               type="button"
               onClick={() => setCollapsed((c) => !c)}
               title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="hidden lg:inline-flex p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="hidden md:inline-flex p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
             </button>
@@ -654,7 +771,7 @@ export function App() {
               setSearchCursor(0);
               setSearchOpen(true);
             }}
-            className="flex min-w-0 items-center justify-between gap-3 w-full max-w-xs sm:max-w-sm px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 hover:border-blue-500 transition-colors"
+            className="flex items-center justify-between gap-3 w-full max-w-xs sm:max-w-sm px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 hover:border-blue-500 transition-colors"
           >
             <span className="flex items-center gap-2 truncate">
               <Search className="w-3.5 h-3.5 shrink-0" />
@@ -667,6 +784,62 @@ export function App() {
 
           {/* Right: Quick Create + Theme Switch */}
           <div className="flex items-center gap-2 shrink-0">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotificationsOpen((open) => !open)}
+                title="Operational notifications"
+                className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+              >
+                <Bell className="w-4 h-4" />
+                {notifications.length > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-rose-600 text-white text-[9px] font-bold flex items-center justify-center">
+                    {notifications.length}
+                  </span>
+                )}
+              </button>
+              {notificationsOpen && (
+                <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl z-50 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">Operational priorities</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">Updated automatically</div>
+                  </div>
+                  {notifications.length === 0 ? (
+                    <div className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                      No urgent operational items.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {notifications.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setNotificationsOpen(false);
+                            navigateTo(item.tab ? { page: item.page, tab: item.tab } : item.page);
+                          }}
+                          className="w-full text-left px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <span className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
+                              item.severity === 'critical'
+                                ? 'bg-rose-500'
+                                : item.severity === 'warning'
+                                  ? 'bg-amber-500'
+                                  : 'bg-blue-500'
+                            }`} />
+                            <div>
+                              <div className="text-xs font-semibold text-slate-900 dark:text-white">{item.title}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{item.detail}</div>
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
             {quickActions.length > 0 && (
               <div className="relative" ref={quickCreateRef}>
                 <button
@@ -714,7 +887,7 @@ export function App() {
         </header>
 
         {/* Page Content */}
-        <main className="flex-1 min-w-0 min-h-0 p-4 md:p-6 overflow-y-auto overflow-x-hidden overscroll-contain">
+        <main className="flex-1 min-w-0 min-h-0 p-4 md:p-6 overflow-y-auto overflow-x-auto print:block print:h-auto print:p-0 print:overflow-visible">
           {activePage === 'dashboard' && <DashboardView onToast={showToast} onNavigate={navigateTo} />}
           {activePage === 'clients' && (
             <ClientsView user={user} perms={perms} onToast={showToast} navIntent={navIntent} />
@@ -722,6 +895,11 @@ export function App() {
           {activePage === 'loans' && (
             <LoansView user={user} perms={perms} onToast={showToast} navIntent={navIntent} />
           )}
+          {activePage === 'collections' && (
+            <CollectionsView user={user} perms={perms} onToast={showToast} onNavigate={navigateTo} />
+          )}
+          {activePage === 'communications' && <CommunicationsView onToast={showToast} />}
+          {activePage === 'applications' && <ApplicationsView onToast={showToast} />}
           {activePage === 'collateral' && <CollateralView user={user} perms={perms} onToast={showToast} />}
           {activePage === 'rollovers' && <RolloversView user={user} perms={perms} onToast={showToast} />}
           {activePage === 'bad_debts' && <BadDebtsView user={user} perms={perms} onToast={showToast} />}
@@ -734,6 +912,7 @@ export function App() {
           )}
           {activePage === 'payroll' && <PayrollView company={company} onToast={showToast} />}
           {activePage === 'audit' && <AuditView onToast={showToast} />}
+          {activePage === 'compliance' && <ComplianceView onToast={showToast} />}
           {activePage === 'users' && user.role === 'admin' && <UsersView onToast={showToast} />}
           {activePage === 'settings' && user.role === 'admin' && (
             <SettingsView onToast={showToast} onCompanyUpdated={loadCompany} />

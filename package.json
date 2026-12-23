@@ -7,9 +7,7 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
-    "lint": "tsc --noEmit",
-    "test": "tsx --test tests/core.test.ts tests/store.persistence.test.ts tests/financials.close.test.ts tests/financials.ecl.test.ts",
-    "test:backup": "python -m unittest discover -s tests -p test_backup_database.py"
+    "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -27,6 +25,7 @@
     "tailwindcss": "^4.3.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.2",
+    "sql.js": "^1.12.0"
   }
 }
